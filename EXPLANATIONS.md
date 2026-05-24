@@ -33,6 +33,34 @@ runs/move_classifier/  { weights, plots, metrics.json }
 
 ---
 
+## 0.5. Mapping to the normalization assignment
+
+The course assignment for the **data preprocessing / normalization** step lists five
+families of operations as suggestions: cleaning, resampling, amplitude normalization,
+synchronization, filtering. Below is exactly which function in our pipeline implements
+each — and why. Detailed reasoning lives in §2.
+
+| Assignment topic | Where it lives | What it does | Why |
+|---|---|---|---|
+| **Synchronization** (časovna poravnava) | `prepare_dataset.resample_to_grid` | Linearly interpolates accel (25 Hz) onto gyro's 100 Hz time grid via `np.interp` | Gyro, accel, mag come at different rates — models want one rectangular tensor with all channels at the same timestamps |
+| **Resampling** (prevzorčenje) | same function | Brings everything to the **gyro rate (100 Hz)** | Gyro carries the cleanest punch-onset cue; downsampling to 25 Hz would smear it |
+| **Cleaning** (čiščenje) — orientation noise | `estimate_gravity_direction` + `rotation_to_canonical_down` | Detects the user's "rest" moment, rotates every sample so gravity points to `+z` (Rodrigues' formula) | Removes the "user fastened the strap slightly differently this session" noise — biggest single source of unwanted variability |
+| **Cleaning** (čiščenje) — gyro bias | `preprocess` (inline: `gyro -= gyro.mean(axis=0)`) | Subtracts the per-recording mean from each gyro axis | MEMS gyros have a few °/s static bias that drifts between power-ups; over a balanced 10 s session the recording mean is a clean bias estimate |
+| **Filtering** (filtriranje) | `highpass` (4th-order Butterworth, zero-phase) | High-passes the accel at 0.5 Hz | Removes residual gravity drift (the gravity vector slowly moves during a punch because the wrist rotates) while preserving punch dynamics in the 5–30 Hz band |
+| **Amplitude normalization** (normalizacija amplitude) — between sensors | `scaler_std` (global per-channel std, fitted on TRAIN only) | Divides each channel by its training-set std → all 6 channels reach ≈ unit variance | Gyro (≈ ±200 °/s) and accel (≈ ±20 m/s²) live on very different scales; the model needs them roughly equalised for stable gradients |
+| **Amplitude normalization** (normalizacija amplitude) — between recordings | same scaler (global, NOT per-recording) | Keeps the relative amplitude between recordings intact; only equalises across channels | Per-recording z-score would destroy "weak punch" information needed by the future correctness head. See §6. |
+
+**Common parameters across team members**: all of `TARGET_HZ`, `HPF_HZ`,
+`PEAK_MIN_DIST_SECS`, `WINDOW_SECS` are module-level constants in `prepare_dataset.py`,
+so the whole team uses identical preprocessing by importing from the same file. The
+fitted `scaler_std` is saved with the dataset (`dataset.npz`) so it can be re-applied
+verbatim to any future recording.
+
+**Demo script** (`demo_preprocessing.py`) takes one decoded `.npz` and renders the
+effect of each step on its own subplot row — see §14.
+
+---
+
 ## 1. Decoding (`decode_logger_data.py`)
 
 The MCU writes a custom binary stream: `0xFFFF` sync marker + 1-byte direction + payload with byte-stuffing (`0xFE` escape) + CRC-16 (ANSI). Each packet contains a 32-bit timestamp and chunks identified by sensor ID (gyro 0x01, accel 0x02, mag 0x03). Sample format is little-endian `<hhh` for gyro and accel, big-endian `>hhh` for mag (yes, the MCU side is inconsistent — this is exactly what the decoder is reproducing).
@@ -247,11 +275,44 @@ runs/move_classifier/
   plots/comparison_val.png           # all 4 val accuracy curves overlaid
   plots/comparison_per_class.png     # grouped bar chart of per-class accuracy
 segmentation_check/                  # PNGs verifying peak detection (per file)
+preprocessing_demo/                  # NEW — per-step visualisation of normalization
+  all_steps.png                      #        one row per pipeline stage
+  before_after.png                   #        raw vs. final, side-by-side
+  hpf_spectrum.png                   #        Welch PSD before/after the 0.5 Hz HPF
+  amplitude_normalization.png        #        bar chart of the per-channel std scaler
 ```
 
 ---
 
-## 13. What to do next
+## 13. Preprocessing demo (`demo_preprocessing.py`)
+
+Course requirement: *"Pripravite tudi Python skripto, ki bo demonstrirala delovanje
+in prikazala primer, iz katerega bo jasno razviden učinek predobdelave."*
+
+Run:
+```bash
+python demo_preprocessing.py
+# optional: --source data/CROSS/correct/<other-file>.npz --out-dir other-dir/
+```
+
+The script takes one decoded `.npz` file, runs each preprocessing step **separately**
+(reusing the functions exported by `prepare_dataset.py` — no duplicated logic), and
+saves four figures into `preprocessing_demo/`:
+
+| File | Shows |
+|---|---|
+| `all_steps.png` | One row per pipeline stage (raw → resample → frame align → gyro bias → HPF). For each row, gyro on the left, accel on the right. The DC offset on accel z (gravity) is clearly visible at the top and disappears after frame alignment + HPF. |
+| `before_after.png` | Side-by-side direct comparison: raw decoded vs. final preprocessed. Most striking effect: the accel z baseline drops from ≈ +10 (gravity) to ≈ 0 (linear-accel only). |
+| `hpf_spectrum.png` | Welch PSD of accel before and after the 0.5 Hz HPF — verifies the filter only attenuates sub-Hz energy and leaves the punch band (5–30 Hz) intact. |
+| `amplitude_normalization.png` | Bar chart of the fitted `scaler_std` per channel — visualises why amplitude normalization is needed (gyro stds ≈ 60, accel stds ≈ 7). |
+
+The demo does **not** write to `dataset.npz` and does **not** modify any pipeline
+file — it is read-only over the existing artefacts. Running it before or after
+`train_move.py` has no effect on training.
+
+---
+
+## 14. What to do next
 
 1. **Record cross-subject data**. Until val data comes from people not in train, all numbers above are an upper bound. The user's plan to record more data is the highest-impact next step.
 2. **Decide deployment target**. If on-MCU: stick with TinyCNN (37k params, int8-quantizable). If on-phone: DilatedCNN (105k params is trivial).

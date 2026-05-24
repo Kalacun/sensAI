@@ -1,7 +1,7 @@
 {
   "MLP": {
     "params": 85444,
-    "train_seconds": 10.378692865371704,
+    "train_seconds": 6.941701889038086,
     "best_val_acc": 0.8645418326693227,
     "final_train_acc": 0.9079627714581179,
     "final_val_acc": 0.8565737051792829,
@@ -40,7 +40,7 @@
   },
   "TinyCNN": {
     "params": 37348,
-    "train_seconds": 14.810917139053345,
+    "train_seconds": 11.846426725387573,
     "best_val_acc": 0.8844621513944223,
     "final_train_acc": 0.9906928645294726,
     "final_val_acc": 0.8446215139442231,
@@ -79,7 +79,7 @@
   },
   "DilatedCNN": {
     "params": 104836,
-    "train_seconds": 21.918699026107788,
+    "train_seconds": 20.862706899642944,
     "best_val_acc": 0.900398406374502,
     "final_train_acc": 0.9979317476732161,
     "final_val_acc": 0.8844621513944223,
@@ -118,7 +118,7 @@
   },
   "CRNN": {
     "params": 61924,
-    "train_seconds": 29.70244312286377,
+    "train_seconds": 29.888582944869995,
     "best_val_acc": 0.8924302788844621,
     "final_train_acc": 0.9937952430196484,
     "final_val_acc": 0.8764940239043825,
