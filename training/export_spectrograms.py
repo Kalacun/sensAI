@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+"""Export STFT spectrogram PNGs from decoded .npz IMU recordings under data/."""
 from __future__ import annotations
 
 import argparse
@@ -104,7 +106,7 @@ def plot_demo(window: np.ndarray, label: str, out_png: Path, cfg: StftConfig,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--data-root", type=Path, default=Path("training/data"))
     parser.add_argument("--out-dir", type=Path, default=Path("spectrograms"))
     parser.add_argument("--demo-dir", type=Path, default=Path("spectrogram_demos"))
     parser.add_argument("--nperseg", type=int, default=64)
