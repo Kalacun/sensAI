@@ -4,3 +4,7 @@ __pycache__/
 
 spectrograms/
 spectrogram_demos/
+
+.DS_Store
+navodila.html
+navodila_files/
