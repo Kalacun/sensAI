@@ -11,6 +11,7 @@
   --blue:        #2563eb;
   --blue-light:  #eff4ff;
   --blue-mid:    #bfcfff;
+  --cyan:        #2563eb;
 
   --green:       #16a34a;
   --green-light: #f0fdf4;
@@ -339,7 +340,7 @@ body {
   cursor: pointer;
   transition: border-color var(--transition);
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http:
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23a8a89e' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;
 }
@@ -696,3 +697,237 @@ body {
   margin: 0 auto 12px;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ══════════════════════════════════════════════════
+   Stats strip — replaces old stats-row, sits above
+   the main grid so it's always prominent
+   ══════════════════════════════════════════════════ */
+.stats-strip {
+  display: flex;
+  align-items: stretch;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  margin-bottom: 18px;
+}
+
+.stat-block {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 12px;
+  transition: background var(--transition);
+}
+.stat-block:hover { background: var(--surface2); }
+
+.stat-divider {
+  width: 1px;
+  background: var(--border);
+  margin: 10px 0;
+  flex-shrink: 0;
+}
+
+/* ══════════════════════════════════════════════════
+   Spectrogram card
+   ══════════════════════════════════════════════════ */
+.spec-card { position: relative; }
+
+/* Verdict pill in card header */
+.verdict-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 3px 10px;
+  border-radius: 20px;
+  text-transform: uppercase;
+}
+.verdict-correct {
+  background: var(--green-light);
+  color: var(--green);
+  border: 1px solid #86efac;
+}
+.verdict-wrong {
+  background: var(--red-light);
+  color: var(--red);
+  border: 1px solid #fca5a5;
+}
+
+/* Card body layout */
+.spec-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Two-canvas side-by-side grid */
+.spec-canvases {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.spec-canvas-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.spec-canvas-label {
+  font-size: 0.67rem;
+  font-weight: 600;
+  color: var(--text2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.spec-rgb {
+  font-weight: 400;
+  color: var(--text3);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.spec-canvas-container {
+  position: relative;
+  width: 100%;
+  height: 88px;
+}
+
+.spec-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: var(--radius);
+  background: #07070f;
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+.spec-canvas.visible { opacity: 1; }
+
+.spec-placeholder {
+  position: absolute;
+  inset: 0;
+  background: var(--surface2);
+  border: 1px dashed var(--border2);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 0.7rem;
+  color: var(--text3);
+}
+
+/* Detected punch info row */
+.spec-punch-info {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 0.78rem;
+}
+.spec-detected-label { color: var(--text2); }
+.spec-detected-label strong { color: var(--text); }
+.spec-conf-label {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--text3);
+}
+
+/* ── Result animations ───────────────────────────── */
+@keyframes correctPop {
+  0%   { box-shadow: 0 0 0 0 rgba(22,163,74,0);    border-color: var(--border); }
+  25%  { box-shadow: 0 0 0 8px rgba(22,163,74,0.22); border-color: var(--green); }
+  100% { box-shadow: 0 0 0 0 rgba(22,163,74,0);    border-color: var(--border); }
+}
+@keyframes wrongShake {
+  0%   { transform: translateX(0);   border-color: var(--border); }
+  12%  { transform: translateX(-6px); border-color: var(--red); }
+  25%  { transform: translateX(6px);  border-color: var(--red); }
+  38%  { transform: translateX(-4px); }
+  50%  { transform: translateX(4px); }
+  65%  { transform: translateX(-2px); }
+  80%  { transform: translateX(2px); }
+  100% { transform: translateX(0);   border-color: var(--border); }
+}
+
+.spec-anim-correct { animation: correctPop  0.9s ease-out forwards; }
+.spec-anim-wrong   { animation: wrongShake  0.7s ease-out forwards; }
+
+/* ── Probability bars ────────────────────────────── */
+.prob-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.prob-title {
+  font-size: 0.67rem;
+  font-weight: 600;
+  color: var(--text3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 2px;
+}
+.prob-row {
+  display: grid;
+  grid-template-columns: 80px 1fr 38px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: var(--radius);
+  transition: background var(--transition);
+}
+.prob-row-detected { background: var(--surface2); }
+
+.prob-move-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.prob-badge {
+  font-size: 0.65rem;
+  font-weight: 700;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface3);
+  color: var(--text2);
+}
+
+.prob-bar-track {
+  height: 5px;
+  background: var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.prob-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.55s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.fill-green { background: var(--green); }
+.fill-red   { background: var(--red); }
+.fill-blue  { background: var(--blue); opacity: 0.5; }
+
+.prob-pct {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--text2);
+  text-align: right;
+}
