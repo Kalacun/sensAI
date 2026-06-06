@@ -48,7 +48,7 @@ function App() {
     setSensorData(null);
   };
 
-  /* ── Socket.IO bootstrap ──────────────────────────────────────────────── */
+  /* Socket.IO bootstrap */
   useEffect(() => {
     window.SenseAI.connect(
 
@@ -109,7 +109,7 @@ function App() {
     };
   }, []);
 
-  /* ── Port discovery ───────────────────────────────────────────────────── */
+  /*  Port discovery  */
   const refreshPorts = async () => {
     try {
       const ports = await window.SenseAI.listPorts();
@@ -123,7 +123,7 @@ function App() {
     }
   };
 
-  /* ── Serial connect / disconnect ──────────────────────────────────────── */
+  /* Serial connect / disconnect  */
   const handleConnect = async () => {
     if (!selectedPort) {
       log('Select a serial port first', 'warn');
@@ -147,8 +147,8 @@ function App() {
 
   const serialConnected = serialStatus === 'connected';
 
-  /* ── Training mode: fixed punch sequence ─────────────────────────────── */
-  // FIX 4: training mode auto-advances through the standard combo
+  /*  Training mode: fixed punch sequence  */
+  //  Training mode auto-advances through the standard combo
   const TRAINING_SEQUENCE = ['JAB', 'JAB', 'CROSS', 'JAB', 'CROSS', 'HOOK', 'UPPERCUT'];
   const trainingIdxRef = useRef(0);
 
@@ -206,7 +206,7 @@ function App() {
                 <PunchSelector
                   selected={selectedPunch}
                   onSelect={setSelectedPunch}
-                  // FIX 4: lock selector in training mode so auto-advance drives it
+                  // Lock selector in training mode so auto-advance drives it
                   disabled={mode === 'training'}
                 />
                 <SensorDisplay data={sensorData} />
@@ -214,7 +214,7 @@ function App() {
 
               {/* ── right column ── */}
               <div className="right-col">
-                {/* FIX 1: pass real windowData instead of null */}
+                {/* Pass real windowData instead of null */}
                 <SpectrogramDisplay result={result} analyzing={analyzing} windowData={windowData} />
                 <StatsBar stats={stats} />
                 <LogConsole

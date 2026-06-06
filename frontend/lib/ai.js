@@ -1,11 +1,5 @@
 /**
  * sensAI — client-side AI bridge (Socket.IO edition)
- *
- * Instead of polling a REST endpoint with a single frame, this module opens a
- * persistent Socket.IO connection to the Python backend.  The backend reads
- * the full IMU stream via PySerial, detects punch peaks in a rolling buffer,
- * runs the trained CNN, and emits `punch_result` events in real time.
- *
  * Public API (mirrors the old fetch-based version so app.jsx needs no changes):
  *
  *   window.SenseAI.connect(onResult, onStatus, onSensorData)
@@ -24,7 +18,7 @@ window.SenseAI = (() => {
   let _onStatus     = null;
   let _onSensorData = null;
 
-  /* ── Socket.IO connection ─────────────────────────────────────────────── */
+  /*  Socket.IO connection  */
 
   function connect(onResult, onStatus, onSensorData) {
     _onResult     = onResult;
@@ -81,7 +75,7 @@ window.SenseAI = (() => {
     }).catch(() => {});
   }
 
-  /* ── Serial control (REST) ────────────────────────────────────────────── */
+  /*  Serial control (REST)  */
 
   async function listPorts() {
     const res = await fetch(`${BASE}/list_ports`);
@@ -107,7 +101,7 @@ window.SenseAI = (() => {
     return res.json();
   }
 
-  /* ── REST fallback (single-frame, kept for compatibility) ─────────────── */
+  /*  REST fallback (single-frame, kept for compatibility)  */
 
   async function analyze(sensorData, punchType) {
     const res = await fetch(`${BASE}/predict`, {

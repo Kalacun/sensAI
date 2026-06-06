@@ -22,7 +22,7 @@ Dependencies:
 """
 from __future__ import annotations
 
-# ── eventlet monkey-patch — MUST come before all other imports ────────────────
+#  eventlet monkey-patch — MUST come before all other imports 
 import eventlet
 eventlet.monkey_patch()
 
@@ -40,12 +40,12 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
-# ── resolve training/ so imports and default paths work from any cwd ─────────
+#  resolve training/ so imports and default paths work from any cwd 
 import sys as _sys
 _TRAINING_DIR = Path(__file__).resolve().parent.parent / "training"
 _sys.path.insert(0, str(_TRAINING_DIR))
 
-# ── local project modules ────────────────────────────────────────────────────
+#  local project modules 
 from decode_logger_data import decode_stream
 from models import MOVE_MODELS
 from prepare_dataset import (
@@ -57,7 +57,7 @@ from prepare_dataset import (
     rotation_to_canonical_down,
 )
 
-# ── constants ────────────────────────────────────────────────────────────────
+#  constants 
 MOVE_CLASSES = ["JAB", "CROSS", "HOOK", "UPPERCUT"]
 
 # Minimum samples between two detected punches (avoids double-triggering).
@@ -87,13 +87,13 @@ ISSUES = {
     ("UPPERCUT", False): ["no leg drive", "elbow flaring"],
 }
 
-# ── Flask / Socket.IO app ────────────────────────────────────────────────────
+#  Flask / Socket.IO app 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = "sensai-secret"
 CORS(app, resources={r"/*": {"origins": "*"}})
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 
-# ── shared state (protected by a threading.Lock where mutated) ───────────────
+# shared state (protected by a threading.Lock where mutated) 
 _lock = threading.Lock()
 
 model:      torch.nn.Module | None = None
@@ -115,7 +115,7 @@ _serial_thread: threading.Thread | None = None
 _serial_running = threading.Event()
 
 
-# ── model loading ────────────────────────────────────────────────────────────
+# model loading
 
 def load_model(model_name: str, weights_path: Path, dataset_path: Path) -> None:
     global model, scaler_std, device
@@ -137,7 +137,7 @@ def load_model(model_name: str, weights_path: Path, dataset_path: Path) -> None:
     print(f"[model] scaler_std: {np.round(scaler_std, 3).tolist()}")
 
 
-# ── preprocessing ─────────────────────────────────────────────────────────────
+# preprocessing
 
 def _preprocess_window(raw_window: np.ndarray) -> np.ndarray:
     """(WINDOW_LEN, 6) raw float64 → (WINDOW_LEN, 6) preprocessed float32.
@@ -201,12 +201,12 @@ def _run_inference(window: np.ndarray) -> dict:
         "feedback":       feedback,
         "issues":         issues,
         "all_probs":      {cls: float(f"{p:.3f}") for cls, p in zip(MOVE_CLASSES, probs)},
-        # FIX 1: send raw window back so the browser can render the spectrogram
+        # send raw window back so the browser can render the spectrogram
         "window_data":    window.tolist(),
     }
 
 
-# ── peak detection on rolling buffer ────────────────────────────────────────
+# peak detection on rolling buffer
 
 def _maybe_detect_and_infer() -> None:
     """Called after every new sample. Detects a punch peak in the buffer and,
@@ -263,7 +263,7 @@ def _maybe_detect_and_infer() -> None:
         socketio.emit("infer_error", {"error": str(exc)})
 
 
-# ── serial reader thread ─────────────────────────────────────────────────────
+#  serial reader thread 
 
 def _serial_reader(port_name: str, baud: int) -> None:
     global _serial_port
@@ -329,7 +329,7 @@ def _handle_serial_line(line: bytes) -> None:
         _maybe_detect_and_infer()
 
 
-# ── REST endpoints ────────────────────────────────────────────────────────────
+#  REST endpoints 
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -404,7 +404,7 @@ def upload_bin():
         file     — the .bin binary
         punch    — expected punch type (e.g. 'JAB')
     """
-    # FIX 6: guard against requests arriving before the model is ready
+    # guard against requests arriving before the model is ready
     if model is None:
         return jsonify({"error": "Model not loaded yet — try again in a moment"}), 503
 
@@ -423,7 +423,7 @@ def upload_bin():
     if len(raw_bytes) == 0:
         return jsonify({"error": "Uploaded file is empty"}), 400
 
-    # ── decode binary stream ─────────────────────────────────────────────────
+    # decode binary stream 
     try:
         arrays, meta = decode_stream(raw_bytes, strict=False)
     except ValueError as exc:
@@ -440,14 +440,14 @@ def upload_bin():
                      f"({y_gyro.shape[0]} < {WINDOW_LEN} needed)"
         }), 422
 
-    # ── resample accel onto gyro time grid ───────────────────────────────────
+    # resample accel onto gyro time grid
     from prepare_dataset import resample_to_grid, detect_peaks, extract_window
     acc_on_gyro = resample_to_grid(t_acc, y_acc, t_gyro)   # (N, 3)
 
     # Build the (N, 6)  [ax ay az gx gy gz] signal that _preprocess_window expects.
     signal_raw = np.concatenate([acc_on_gyro, y_gyro], axis=1)  # (N, 6)
 
-    # ── detect all punch peaks ───────────────────────────────────────────────
+    # detect all punch peaks
     signal_gyro_first = np.concatenate([y_gyro, acc_on_gyro], axis=1)  # (N,6) gyro cols 0:3
     peaks = detect_peaks(signal_gyro_first)
 
@@ -457,7 +457,7 @@ def upload_bin():
             "meta": meta,
         }), 422
 
-    # ── run inference for each peak ──────────────────────────────────────────
+    #  run inference for each peak
     with _lock:
         global _expected_punch
         _expected_punch = expected
@@ -504,7 +504,7 @@ def predict_single():
     The server pads a single sample into a centred window, runs inference,
     and returns the result synchronously.
     """
-    # FIX 6: guard against model-not-loaded here too
+    # guard against model-not-loaded here too
     if model is None:
         return jsonify({"error": "Model not loaded yet — try again in a moment"}), 503
 
@@ -536,7 +536,7 @@ def predict_single():
     return jsonify(result)
 
 
-# ── Socket.IO events ──────────────────────────────────────────────────────────
+#  Socket.IO events 
 
 @socketio.on("connect")
 def on_ws_connect():
@@ -555,7 +555,7 @@ def on_ws_set_punch(data):
             _expected_punch = punch
 
 
-# ── CLI ───────────────────────────────────────────────────────────────────────
+#  CLI 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="sensAI PySerial inference server")

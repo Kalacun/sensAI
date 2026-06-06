@@ -28,7 +28,7 @@ window.SerialPanel = function SerialPanel({
   };
   const statusColor = statusColors[serialStatus] || 'var(--text3)';
 
-  /* ── file upload ──────────────────────────────────────────────────────── */
+  /* file upload  */
   const handleFileChange = (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -67,7 +67,7 @@ window.SerialPanel = function SerialPanel({
   const verdictColor = (v) =>
     v === 'CORRECT' ? 'var(--green)' : 'var(--red)';
 
-  /* ── render ───────────────────────────────────────────────────────────── */
+  /*  render  */
   return (
     <div className="card">
       <div className="card-header">
@@ -109,7 +109,7 @@ window.SerialPanel = function SerialPanel({
 
       <div className="card-body" style={{ paddingTop: 0 }}>
 
-        {/* ── SERIAL TAB ── */}
+        {/*  SERIAL TAB  */}
         {tab === 'serial' && (<>
           <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.5rem' }}>
             <select
@@ -184,7 +184,7 @@ window.SerialPanel = function SerialPanel({
           </div>
         </>)}
 
-        {/* ── FILE TAB ── */}
+        {/*  FILE TAB  */}
         {tab === 'file' && (<>
           {/* Drop zone */}
           <div

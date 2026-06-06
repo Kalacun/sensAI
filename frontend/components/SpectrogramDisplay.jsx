@@ -1,10 +1,9 @@
 /* SpectrogramDisplay.jsx
    Drop into components/SpectrogramDisplay.jsx
-   Replaces VerdictDisplay + FeedbackPanel.
 */
 
 (function () {
-  // ── STFT helpers (mirrors make_spectrograms.py) ───────────────────────────
+  //  STFT helpers (mirrors make_spectrograms.py) 
   const FS      = 100;
   const NPERSEG = 32;
   const NOVERLAP= 28;   // hop = 4
@@ -19,8 +18,7 @@
   }
   const HANN_WIN = hann(NPERSEG);
 
-  /** Magnitude spectrogram for one channel signal (Float32Array length T).
-      Returns { data: Float32Array(nFreq×nFrames), nFreq, nFrames } row-major. */
+  /** Magnitude spectrogram for one channel signal (Float32Array length T) */
   function stftMag(signal) {
     const nFrames = Math.floor((signal.length - NPERSEG) / HOP) + 1;
     const nFreq   = Math.floor(NFFT / 2) + 1;
@@ -53,8 +51,7 @@
     return out;
   }
 
-  /** Paint an RGB spectrogram onto a canvas.
-      channelIndices: [r, g, b] indices into the (100×6) windowData columns. */
+  /** Paint an RGB spectrogram onto a canvas.*/
   function renderSpec(canvas, windowData, channelIndices) {
     if (!windowData || windowData.length < 100 * 6) return;
     const signals = channelIndices.map(c => {
@@ -83,7 +80,7 @@
     ctx.putImageData(img, 0, 0);
   }
 
-  // ── Component ──────────────────────────────────────────────────────────────
+  // Component 
   const { useRef, useEffect, useState } = React;
 
   window.SpectrogramDisplay = function SpectrogramDisplay({ result, analyzing, windowData }) {
