@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    branches: [release]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest
+
+      - name: Run tests before packaging
+        run: pytest tests/ -v
+
+      - name: Build release artifact
+        run: |
+          mkdir -p dist
+          tar -czf "dist/sensAI-${GITHUB_SHA::7}.tar.gz" \
+            --exclude='.git' \
+            --exclude='dist' \
+            --exclude='training/data' \
+            --exclude='training/runs' \
+            --exclude='training/preprocessing_demo' \
+            --exclude='training/segmentation_check' \
+            --exclude='training/spectrograms_examples' \
+            --exclude='*.npz' \
+            --exclude='*.bin' \
+            --exclude='*.png' \
+            recorder frontend training README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensAI-release
+          path: dist/

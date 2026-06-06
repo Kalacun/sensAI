@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+"""Export STFT spectrogram PNGs from decoded .npz IMU recordings under data/."""
 from __future__ import annotations
 
 import argparse
@@ -13,9 +15,9 @@ from prepare_dataset import TARGET_HZ, detect_peaks, extract_window, preprocess
 
 @dataclass(frozen=True)
 class StftConfig:
-    nperseg: int = 64
-    noverlap: int = 32
-    nfft: int = 128
+    nperseg: int = 32
+    noverlap: int = 28
+    nfft: int = 64
 
 
 def channel_stft(signal: np.ndarray, fs: float, cfg: StftConfig) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -104,12 +106,12 @@ def plot_demo(window: np.ndarray, label: str, out_png: Path, cfg: StftConfig,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--data-root", type=Path, default=Path("training/data"))
     parser.add_argument("--out-dir", type=Path, default=Path("spectrograms"))
     parser.add_argument("--demo-dir", type=Path, default=Path("spectrogram_demos"))
-    parser.add_argument("--nperseg", type=int, default=64)
-    parser.add_argument("--noverlap", type=int, default=32)
-    parser.add_argument("--nfft", type=int, default=128)
+    parser.add_argument("--nperseg", type=int, default=32)
+    parser.add_argument("--noverlap", type=int, default=28)
+    parser.add_argument("--nfft", type=int, default=64)
     parser.add_argument("--max-files", type=int, default=0, help="0 = all files")
     parser.add_argument("--demo", action="store_true")
     args = parser.parse_args()
