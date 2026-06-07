@@ -6,15 +6,15 @@ rolling 100-sample buffer, detects punch peaks via gyro magnitude, extracts
 windows, runs the trained move-classifier, and broadcasts results to the
 browser over a WebSocket (Socket.IO).
 
-STM32 serial format (one line per sample, '\n'-terminated):
-    ax,ay,az,gx,gy,gz
-Units:
-    accel  →  m/s²   (or any consistent unit — scaler_std handles it)
-    gyro   →  °/s
+STM32 serial format: binary packets framed by 0xFF 0xFF sync markers,
+byte-stuffed payload with CRC16.  Decoded by decode_logger_data.decode_packet().
+  Gyro  → int16 LE × 8.75e-3  → °/s   @ 100 Hz
+  Accel → int16 LE × 9.8e-4   → m/s²  @  25 Hz
 
 Run:
-    python server.py --port COM3 --baud 115200          # Windows
-    python server.py --port /dev/ttyUSB0 --baud 115200  # Linux/Mac
+    python server.py --port COM3 --baud 115200                    # Windows
+    python server.py --port /dev/ttyUSB0 --baud 115200            # Linux
+    python server.py --port /dev/cu.usbmodem14201 --baud 115200   # macOS
     python server.py --list-ports                        # discover ports
 
 Dependencies:
@@ -22,15 +22,20 @@ Dependencies:
 """
 from __future__ import annotations
 
-#  eventlet monkey-patch — MUST come before all other imports 
-import eventlet
-eventlet.monkey_patch()
-
 import argparse
+import logging
+import struct
 import threading
 import time
 from collections import deque
 from pathlib import Path
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("sensai")
 
 import numpy as np
 import serial
@@ -46,7 +51,7 @@ _TRAINING_DIR = Path(__file__).resolve().parent.parent / "training"
 _sys.path.insert(0, str(_TRAINING_DIR))
 
 #  local project modules 
-from decode_logger_data import decode_stream
+from decode_logger_data import ARRAY_LAYOUT, ACC_ID, GYRO_ID, decode_packet, decode_stream
 from models import MOVE_MODELS
 from prepare_dataset import (
     HPF_HZ,
@@ -93,7 +98,7 @@ _FRONTEND_DIR = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=str(_FRONTEND_DIR), static_url_path="")
 app.config["SECRET_KEY"] = "sensai-secret"
 CORS(app, resources={r"/*": {"origins": "*"}})
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 # shared state (protected by a threading.Lock where mutated) 
 _lock = threading.Lock()
@@ -116,6 +121,19 @@ _serial_port: serial.Serial | None = None
 _serial_thread: threading.Thread | None = None
 _serial_running = threading.Event()
 
+# Connected WebSocket clients.
+_connected_sids: set = set()
+_connected_sids_lock = threading.Lock()
+
+# Rate-limit sensor_data emits to ~20 Hz.
+_SENSOR_EMIT_INTERVAL = 0.05
+_last_sensor_emit_t: float = 0.0
+
+# Live binary-stream decoder state (serial reader thread only — no lock needed).
+_stream_buf: bytearray = bytearray()
+_last_accel: list[float] = [0.0, 0.0, 0.0]   # ax ay az, physical units
+_samples_ok: int = 0
+
 
 # model loading
 
@@ -132,11 +150,11 @@ def load_model(model_name: str, weights_path: Path, dataset_path: Path) -> None:
     model.load_state_dict(state)
     model.to(device)
     model.eval()
-    print(f"[model] Loaded {model_name} from {weights_path}")
+    log.info("Loaded %s from %s", model_name, weights_path)
 
     data = np.load(dataset_path, allow_pickle=True)
     scaler_std = data["scaler_std"].astype(np.float32)
-    print(f"[model] scaler_std: {np.round(scaler_std, 3).tolist()}")
+    log.info("scaler_std: %s", np.round(scaler_std, 3).tolist())
 
 
 # preprocessing
@@ -258,45 +276,56 @@ def _maybe_detect_and_infer() -> None:
     try:
         result = _run_inference(window)
         socketio.emit("punch_result", result)
-        print(f"[infer] {result['punch_detected']} ({result['confidence']}%) "
-              f"→ {result['verdict']}")
+        log.info("Punch: %s (%d%%) → %s", result['punch_detected'], result['confidence'], result['verdict'])
     except Exception as exc:
-        print(f"[infer] ERROR: {exc}")
+        log.error("Inference error: %s", exc, exc_info=True)
         socketio.emit("infer_error", {"error": str(exc)})
 
 
-#  serial reader thread 
+#  serial reader thread
 
 def _serial_reader(port_name: str, baud: int) -> None:
     global _serial_port
-    print(f"[serial] Opening {port_name} @ {baud} baud …")
+    log.info("Opening %s @ %d baud …", port_name, baud)
     try:
         ser = serial.Serial(port_name, baud, timeout=1)
         _serial_port = ser
     except serial.SerialException as exc:
-        print(f"[serial] FAILED to open port: {exc}")
+        log.error("FAILED to open port: %s", exc)
         socketio.emit("serial_status", {"status": "error", "message": str(exc)})
         return
 
+    log.info("Serial port open. Emitting connected status…")
     socketio.emit("serial_status", {"status": "connected", "port": port_name})
-    print(f"[serial] Connected to {port_name}")
+    log.info("Connected to %s", port_name)
 
-    line_buf = b""
+    bytes_received = 0
+    packets_decoded = 0
+    last_log_t = time.monotonic()
+
     while _serial_running.is_set():
         try:
             chunk = ser.read(ser.in_waiting or 1)
         except serial.SerialException as exc:
-            print(f"[serial] Read error: {exc}")
+            log.error("Read error: %s", exc)
             socketio.emit("serial_status", {"status": "error", "message": str(exc)})
             break
 
         if not chunk:
             continue
 
-        line_buf += chunk
-        while b"\n" in line_buf:
-            line, line_buf = line_buf.split(b"\n", 1)
-            _handle_serial_line(line.strip())
+        bytes_received += len(chunk)
+        packets_decoded += _handle_stream_bytes(chunk)
+
+        now = time.monotonic()
+        if now - last_log_t >= 5.0:
+            log.debug(
+                "Serial throughput: %d bytes, %d packets in last 5 s  |  buffer=%d  samples=%d",
+                bytes_received, packets_decoded, len(_buffer), _samples_ok,
+            )
+            bytes_received = 0
+            packets_decoded = 0
+            last_log_t = now
 
     try:
         ser.close()
@@ -304,31 +333,105 @@ def _serial_reader(port_name: str, baud: int) -> None:
         pass
     _serial_port = None
     socketio.emit("serial_status", {"status": "disconnected"})
-    print("[serial] Port closed.")
+    log.info("Port closed.")
 
 
-def _handle_serial_line(line: bytes) -> None:
-    """Parse one CSV line and push sample into the rolling buffer."""
+_SYNC = b"\xff\xff"
+_MAX_STREAM_BUF = 8192   # discard if we can't find a second sync within this many bytes
+
+def _handle_stream_bytes(chunk: bytes) -> int:
+    """Append raw bytes to the stream buffer and decode any complete packets.
+    Returns the number of packets successfully decoded."""
+    global _stream_buf
+    _stream_buf.extend(chunk)
+
+    # Trim runaway buffer (sync marker never found in a long window → corrupt data).
+    if len(_stream_buf) > _MAX_STREAM_BUF:
+        idx = _stream_buf.find(_SYNC, 1)
+        _stream_buf = _stream_buf[idx:] if idx != -1 else bytearray()
+
+    decoded = 0
+    while True:
+        # Ensure buffer starts at a sync marker.
+        idx = _stream_buf.find(_SYNC)
+        if idx == -1:
+            # Keep last byte in case it is the first 0xFF of an upcoming marker.
+            _stream_buf = _stream_buf[-1:] if _stream_buf else bytearray()
+            break
+        if idx > 0:
+            _stream_buf = _stream_buf[idx:]
+
+        # Find the next sync marker to know where this packet ends.
+        next_idx = _stream_buf.find(_SYNC, 2)
+        if next_idx == -1:
+            break   # packet not yet complete
+
+        raw_packet = bytes(_stream_buf[:next_idx])
+        _stream_buf = _stream_buf[next_idx:]
+
+        if _handle_binary_packet(raw_packet):
+            decoded += 1
+
+    return decoded
+
+
+def _handle_binary_packet(raw_packet: bytes) -> bool:
+    """Decode one binary packet and push its gyro+accel samples into the buffer.
+    Returns True on success."""
+    global _last_accel, _samples_ok, _last_sensor_emit_t
+
     try:
-        parts = [float(x) for x in line.decode("ascii", errors="ignore").split(",")]
-    except ValueError:
-        return
+        _, chunks = decode_packet(raw_packet)
+    except (ValueError, struct.error):
+        return False
 
-    if len(parts) < 6:
-        return
+    gyro_samples = chunks.get(GYRO_ID, [])
+    acc_samples  = chunks.get(ACC_ID,  [])
 
-    ax, ay, az, gx, gy, gz = parts[:6]
+    if not gyro_samples:
+        return False
 
-    # Push to rolling buffer (thread-safe: deque.append is atomic in CPython).
-    _buffer.append((ax, ay, az, gx, gy, gz))
+    gyro_scale = ARRAY_LAYOUT[GYRO_ID]["scale"]
+    acc_scale  = ARRAY_LAYOUT[ACC_ID]["scale"]
 
-    # Emit live sensor values to the browser.
-    socketio.emit("sensor_data", {"ax": ax, "ay": ay, "az": az,
-                                   "gx": gx, "gy": gy, "gz": gz})
+    if acc_samples:
+        last_raw = acc_samples[-1]
+        _last_accel = [v * acc_scale for v in last_raw]
 
-    # Try to detect a punch and infer.
+    ax, ay, az = _last_accel
+
+    for i, gyro_raw in enumerate(gyro_samples):
+        # Interpolate accel linearly across the gyro samples in this packet.
+        if acc_samples and len(acc_samples) > 1:
+            t = i / max(len(gyro_samples) - 1, 1)
+            idx = min(int(t * (len(acc_samples) - 1)), len(acc_samples) - 2)
+            frac = t * (len(acc_samples) - 1) - idx
+            r0, r1 = acc_samples[idx], acc_samples[idx + 1]
+            ax = (r0[0] + frac * (r1[0] - r0[0])) * acc_scale
+            ay = (r0[1] + frac * (r1[1] - r0[1])) * acc_scale
+            az = (r0[2] + frac * (r1[2] - r0[2])) * acc_scale
+
+        gx = gyro_raw[0] * gyro_scale
+        gy = gyro_raw[1] * gyro_scale
+        gz = gyro_raw[2] * gyro_scale
+
+        _buffer.append((ax, ay, az, gx, gy, gz))
+        _samples_ok += 1
+
+        if _samples_ok == 1:
+            log.info("First valid sample — ax=%.3f ay=%.3f az=%.3f gx=%.3f gy=%.3f gz=%.3f",
+                     ax, ay, az, gx, gy, gz)
+
+    now = time.monotonic()
+    if now - _last_sensor_emit_t >= _SENSOR_EMIT_INTERVAL:
+        socketio.emit("sensor_data", {"ax": ax, "ay": ay, "az": az,
+                                       "gx": gx, "gy": gy, "gz": gz})
+        _last_sensor_emit_t = now
+
     if model is not None:
         _maybe_detect_and_infer()
+
+    return True
 
 
 #  REST endpoints
@@ -371,6 +474,10 @@ def connect_serial():
         return jsonify({"error": "already connected — disconnect first"}), 400
 
     _buffer.clear()
+    global _stream_buf, _last_accel, _samples_ok
+    _stream_buf = bytearray()
+    _last_accel = [0.0, 0.0, 0.0]
+    _samples_ok = 0
     _serial_running.set()
     _serial_thread = threading.Thread(
         target=_serial_reader, args=(port_name, baud), daemon=True
@@ -547,10 +654,23 @@ def predict_single():
 
 @socketio.on("connect")
 def on_ws_connect():
-    print("[ws] Browser connected")
+    from flask import request as _req
+    with _connected_sids_lock:
+        _connected_sids.add(_req.sid)
+        count = len(_connected_sids)
+    log.info("Browser connected  sid=%s  total=%d", _req.sid, count)
     socketio.emit("serial_status", {
         "status": "connected" if (_serial_port and _serial_port.is_open) else "disconnected"
-    })
+    }, to=_req.sid)
+
+
+@socketio.on("disconnect")
+def on_ws_disconnect():
+    from flask import request as _req
+    with _connected_sids_lock:
+        _connected_sids.discard(_req.sid)
+        count = len(_connected_sids)
+    log.info("Browser disconnected  sid=%s  remaining=%d", _req.sid, count)
 
 
 @socketio.on("set_punch")
@@ -571,7 +691,7 @@ def main() -> None:
                         default=_TRAINING_DIR / "runs/move_classifier/weights/DilatedCNN_best.pt")
     parser.add_argument("--dataset", type=Path, default=_TRAINING_DIR / "dataset.npz")
     parser.add_argument("--port",    default=None,
-                        help="Serial port (e.g. COM3 or /dev/ttyUSB0). "
+                        help="Serial port (e.g. COM3, /dev/ttyUSB0, /dev/cu.usbmodem*). "
                              "Omit to start without auto-connecting.")
     parser.add_argument("--baud",    type=int, default=115200)
     parser.add_argument("--host",    default="127.0.0.1")
@@ -600,9 +720,10 @@ def main() -> None:
         )
         t.start()
 
-    print(f"\nsensAI server running on http://{args.host}:{args.http_port}")
-    print("WebSocket endpoint: ws://{}:{}/socket.io/".format(args.host, args.http_port))
-    socketio.run(app, host=args.host, port=args.http_port, debug=False)
+    log.info("sensAI server running on http://%s:%d", args.host, args.http_port)
+    log.info("WebSocket: ws://%s:%d/socket.io/", args.host, args.http_port)
+    socketio.run(app, host=args.host, port=args.http_port, debug=False,
+                 allow_unsafe_werkzeug=True)
 
 
 if __name__ == "__main__":
