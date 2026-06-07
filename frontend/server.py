@@ -45,12 +45,12 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
-#  resolve training/ so imports and default paths work from any cwd 
+#  resolve training/ so imports and default paths work from any cwd
 import sys as _sys
 _TRAINING_DIR = Path(__file__).resolve().parent.parent / "training"
 _sys.path.insert(0, str(_TRAINING_DIR))
 
-#  local project modules 
+#  local project modules
 from decode_logger_data import ARRAY_LAYOUT, ACC_ID, GYRO_ID, decode_packet, decode_stream
 from models import MOVE_MODELS
 from prepare_dataset import (
@@ -62,15 +62,20 @@ from prepare_dataset import (
     rotation_to_canonical_down,
 )
 
-#  constants 
+#  constants
 MOVE_CLASSES = ["JAB", "CROSS", "HOOK", "UPPERCUT"]
 
 # Minimum samples between two detected punches (avoids double-triggering).
 # 0.4 s × 100 Hz = 40 samples.
-PEAK_MIN_DIST = int(0.4 * TARGET_HZ)
+PEAK_MIN_DIST = int(0.5 * TARGET_HZ)
 
 # Peak threshold: gyro_magnitude must exceed mean + N × std of the buffer.
 PEAK_THRESHOLD_SD = 1.5
+
+# Accel gate: peak accel magnitude in the recent window must exceed this
+# (m/s²) before the gyro peak search and model inference even run.
+# ~15 m/s² ≈ 1.5 g, well above resting noise (~9.8 m/s² gravity + small drift).
+ACCEL_GATE_MS2 = 20.0
 
 # How many samples to keep in the rolling buffer (3 s @ 100 Hz).
 BUFFER_LEN = int(3.0 * TARGET_HZ)
@@ -92,7 +97,7 @@ ISSUES = {
     ("UPPERCUT", False): ["no leg drive", "elbow flaring"],
 }
 
-#  Flask / Socket.IO app 
+#  Flask / Socket.IO app
 _FRONTEND_DIR = Path(__file__).resolve().parent
 
 app = Flask(__name__, static_folder=str(_FRONTEND_DIR), static_url_path="")
@@ -100,7 +105,7 @@ app.config["SECRET_KEY"] = "sensai-secret"
 CORS(app, resources={r"/*": {"origins": "*"}})
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
-# shared state (protected by a threading.Lock where mutated) 
+# shared state (protected by a threading.Lock where mutated)
 _lock = threading.Lock()
 
 model:      torch.nn.Module | None = None
@@ -240,6 +245,13 @@ def _maybe_detect_and_infer() -> None:
         return   # not enough data yet
 
     arr = np.array(buf_snap, dtype=np.float64)   # (N, 6)  ax ay az gx gy gz
+
+    # Accel gate: skip model entirely if peak accel in the recent window is
+    # below threshold — avoids false triggers from slow/stationary movement.
+    accel_mag = np.linalg.norm(arr[-WINDOW_LEN:, 0:3], axis=1)
+    if accel_mag.max() < ACCEL_GATE_MS2:
+        return
+
     gyro_mag = np.linalg.norm(arr[:, 3:6], axis=1)
 
     mu = gyro_mag.mean()
@@ -537,7 +549,7 @@ def upload_bin():
     if len(raw_bytes) == 0:
         return jsonify({"error": "Uploaded file is empty"}), 400
 
-    # decode binary stream 
+    # decode binary stream
     try:
         arrays, meta = decode_stream(raw_bytes, strict=False)
     except ValueError as exc:
@@ -650,7 +662,7 @@ def predict_single():
     return jsonify(result)
 
 
-#  Socket.IO events 
+#  Socket.IO events
 
 @socketio.on("connect")
 def on_ws_connect():
@@ -682,7 +694,7 @@ def on_ws_set_punch(data):
             _expected_punch = punch
 
 
-#  CLI 
+#  CLI
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="sensAI PySerial inference server")
