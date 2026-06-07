@@ -36,7 +36,7 @@ import numpy as np
 import serial
 import serial.tools.list_ports
 import torch
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from flask_socketio import SocketIO
 
@@ -88,7 +88,9 @@ ISSUES = {
 }
 
 #  Flask / Socket.IO app 
-app = Flask(__name__)
+_FRONTEND_DIR = Path(__file__).resolve().parent
+
+app = Flask(__name__, static_folder=str(_FRONTEND_DIR), static_url_path="")
 app.config["SECRET_KEY"] = "sensai-secret"
 CORS(app, resources={r"/*": {"origins": "*"}})
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
@@ -329,7 +331,12 @@ def _handle_serial_line(line: bytes) -> None:
         _maybe_detect_and_infer()
 
 
-#  REST endpoints 
+#  REST endpoints
+
+@app.route("/")
+def index():
+    return send_from_directory(_FRONTEND_DIR, "index.html")
+
 
 @app.route("/health", methods=["GET"])
 def health():
