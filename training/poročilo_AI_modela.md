@@ -1,11 +1,5 @@
 # sensAI — Poročilo o kakovosti modela za prepoznavanje udarcev
 
-> Datum: junij 2026  
-> Avtor: Aleks Kalačun  
-> Podatki: `dataset.npz`, `runs/move_classifier/metrics.json`, benchmark merjen med pripravo poročila
-
----
-
 ## 1. Kontekst in cilj
 
 sensAI je sistem za analizo tehnik v boksu. Na zapestju nosi IMU (STM32 z LSM6DSL/gyro + accel), ki s frekvenco 100 Hz zajema gibanje. Cilj modela je iz **1,0-sekundnega okna IMU-signalov** (100 vzorcev × 6 kanalov) razpoznati tip udarca:
