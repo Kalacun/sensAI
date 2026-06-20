@@ -1,4 +1,6 @@
 venv/
+.venv-deploy/
+.run/
 __pycache__/
 *.pyc
 
