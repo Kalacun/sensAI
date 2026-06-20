@@ -20,7 +20,8 @@ window.PunchSelector = function PunchSelector({ selected, onSelect, disabled }) 
         </span>
       </div>
       <div className="card-body">
-        <div className="punch-grid">
+        <PunchAnimation selected={selected} disabled={disabled} />
+        <div className="punch-grid" style={{ marginTop: '12px' }}>
           {PUNCH_TYPES.map(p => (
             <button
               key={p.key}
