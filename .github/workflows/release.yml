@@ -37,10 +37,22 @@ jobs:
             --exclude='*.npz' \
             --exclude='*.bin' \
             --exclude='*.png' \
-            recorder frontend training README.md
+            recorder webapp training deploy README.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: sensAI-release
           path: dist/
+
+  # Deploy runs on a self-hosted runner installed on the local server.
+  # GitHub-hosted runners can't reach a private local machine, so the runner
+  # lives on the deploy target and rolls out + restarts the service there.
+  deploy:
+    needs: build
+    runs-on: [self-hosted, sensai-local]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to local server
+        run: bash deploy/deploy_local.sh
