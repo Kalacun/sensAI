@@ -259,6 +259,26 @@ body {
 }
 .btn-back:hover { border-color: var(--border2); color: var(--text); }
 
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.btn-sound {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 3px 8px;
+  font-size: 0.9rem;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: all var(--transition);
+  opacity: 1;
+}
+.btn-sound:hover { border-color: var(--border2); background: var(--surface2); }
+.btn-sound.sound-off { opacity: 0.45; }
+
 .header-status {
   display: flex;
   align-items: center;
