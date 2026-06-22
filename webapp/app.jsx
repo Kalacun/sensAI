@@ -1,7 +1,52 @@
 const { useState, useRef, useCallback, useEffect } = React;
 
+// Synthesises a short tone using the Web Audio API.
+// type: 'correct' → rising chime, 'wrong' → descending buzz.
+function playPunchSound(type) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+
+    if (type === 'correct') {
+      // Two-note rising chime: E5 → G5
+      const notes = [{ freq: 659, start: 0 }, { freq: 784, start: 0.1 }];
+      notes.forEach(({ freq, start }) => {
+        const osc  = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, ctx.currentTime + start);
+        gain.gain.setValueAtTime(0, ctx.currentTime + start);
+        gain.gain.linearRampToValueAtTime(0.18, ctx.currentTime + start + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + 0.35);
+        osc.start(ctx.currentTime + start);
+        osc.stop(ctx.currentTime + start + 0.36);
+      });
+    } else {
+      // Short descending buzz: sawtooth drop
+      const osc  = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(220, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(80, ctx.currentTime + 0.25);
+      gain.gain.setValueAtTime(0.12, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.29);
+    }
+
+    // Auto-close context after sounds finish to avoid leaking resources.
+    setTimeout(() => ctx.close(), 800);
+  } catch (_) {
+    // Web Audio not available — fail silently.
+  }
+}
+
 function App() {
   const [mode, setMode] = useState(null);
+  const [soundEnabled, setSoundEnabled] = useState(true);
 
   const [wsConnected,    setWsConnected]    = useState(false);
   const [serialStatus,   setSerialStatus]   = useState('disconnected');
@@ -20,6 +65,10 @@ function App() {
 
   // FIX 2: debounce timer ref so the analyzing spinner auto-clears on silence
   const analyzingTimer = useRef(null);
+
+  // Ref so the Socket.IO closure always reads the latest soundEnabled value.
+  const soundEnabledRef = useRef(soundEnabled);
+  useEffect(() => { soundEnabledRef.current = soundEnabled; }, [soundEnabled]);
 
   const selectedPunchRef = useRef(selectedPunch);
   useEffect(() => {
@@ -60,6 +109,7 @@ function App() {
         setResult(res);
         setWindowData(res.window_data ?? null);  // FIX 1: unpack window from result
         triggerFlash(isOk ? 'green' : 'red');
+        if (soundEnabledRef.current) playPunchSound(isOk ? 'correct' : 'wrong');
         setStats(prev => ({
           total:   prev.total + 1,
           correct: prev.correct + (isOk ? 1 : 0),
@@ -182,7 +232,9 @@ function App() {
             <Header
               connected={serialConnected}
               mode={mode}
-              onBack={handleBack}  // FIX 5: use reset handler
+              onBack={handleBack}
+              soundEnabled={soundEnabled}
+              onToggleSound={() => setSoundEnabled(v => !v)}
             />
 
             <div className="main-grid">
