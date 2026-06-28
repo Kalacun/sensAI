@@ -53,10 +53,10 @@
 
   /** Paint an RGB spectrogram onto a canvas.*/
   function renderSpec(canvas, windowData, channelIndices) {
-    if (!windowData || windowData.length < 100 * 6) return;
+    if (!windowData || windowData.length < 100) return;
     const signals = channelIndices.map(c => {
       const s = new Float32Array(100);
-      for (let t = 0; t < 100; t++) s[t] = windowData[t * 6 + c];
+      for (let t = 0; t < 100; t++) s[t] = windowData[t][c];
       return s;
     });
     const specs  = signals.map(stftMag);
@@ -92,8 +92,8 @@
     useEffect(() => {
       if (!result || !windowData) return;
       const isOk = result.verdict === 'CORRECT';
-      renderSpec(gyroRef.current,  windowData, [0, 1, 2]);
-      renderSpec(accelRef.current, windowData, [3, 4, 5]);
+      renderSpec(gyroRef.current,  windowData, [3, 4, 5]);   // gx gy gz (window cols 3:6)
+      renderSpec(accelRef.current, windowData, [0, 1, 2]);   // ax ay az (window cols 0:3)
       setHasSpec(true);
       setAnimClass(isOk ? 'spec-anim-correct' : 'spec-anim-wrong');
       setTimeout(() => setAnimClass(''), 900);
