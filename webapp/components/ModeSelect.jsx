@@ -3,15 +3,15 @@ window.ModeSelect = function ModeSelect({ onSelect }) {
     {
       id: 'training', cls: 'cyan-card', icon: '🥊', badge: 'Guided',
       title: 'Training Mode',
-      desc: 'Structured session with a fixed punch sequence. sensAI coaches you rep-by-rep and flags recurring faults.',
-      features: ['Preset sequences (Jab → Cross → Hook)', 'Rep counter & session accuracy', 'Fault pattern detection', 'Auto-advances punch type'],
+      desc: 'Structured session with a fixed punch sequence. sensAI compares each detected punch with the requested type.',
+      features: ['Preset sequences (Jab → Cross → Hook)', 'Rep counter & session accuracy', 'Punch type confidence', 'Auto-advances punch type'],
       btnLabel: 'Start Training',
     },
     {
       id: 'custom', cls: 'green-card', icon: '⚙️', badge: 'Freestyle',
       title: 'Custom Mode',
       desc: 'Full manual control. Select any punch type, connect your STM32, and analyse individual movements as you throw them.',
-      features: ['Free punch type selection', 'Manual or live serial input', 'Detailed per-punch breakdown', 'Configurable baud rate'],
+      features: ['Free punch type selection', 'File upload or live serial input', 'Detailed per-punch breakdown', 'Configurable baud rate'],
       btnLabel: 'Open Custom',
     },
   ];

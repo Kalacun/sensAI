@@ -4,6 +4,13 @@ on:
   push:
     branches: [release]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: sensai-release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pytest
+          pip install -r requirements-dev.txt
 
       - name: Run tests before packaging
         run: pytest tests/ -v
@@ -30,14 +37,24 @@ jobs:
             --exclude='.git' \
             --exclude='dist' \
             --exclude='training/data' \
-            --exclude='training/runs' \
             --exclude='training/preprocessing_demo' \
             --exclude='training/segmentation_check' \
             --exclude='training/spectrograms_examples' \
-            --exclude='*.npz' \
+            --exclude='training/dataset_spec.npz' \
             --exclude='*.bin' \
-            --exclude='*.png' \
-            recorder webapp training deploy README.md
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='.DS_Store' \
+            --exclude='.ipynb_checkpoints' \
+            --exclude='recorder/captured_data' \
+            recorder webapp training deploy docs tests README.md requirements-dev.txt
+
+      - name: Verify packaged inference
+        run: |
+          mkdir -p /tmp/sensai-release-check
+          tar -xzf dist/*.tar.gz -C /tmp/sensai-release-check
+          cd /tmp/sensai-release-check
+          python -m pytest tests/test_server.py -q
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -49,10 +66,14 @@ jobs:
   # GitHub-hosted runners can't reach a private local machine, so the runner
   # lives on the deploy target and rolls out + restarts the service there.
   deploy:
+    environment: sensai-local
     needs: build
+    if: ${{ vars.SENSAI_ENABLE_LOCAL_DEPLOY == 'true' }}
     runs-on: [self-hosted, sensai-local]
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
 
       - name: Deploy to local server
         run: bash deploy/deploy_local.sh

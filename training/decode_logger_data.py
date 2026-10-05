@@ -78,7 +78,7 @@ def iter_raw_packets(stream: bytes):
 
 
 def decode_packet(raw_packet: bytes) -> tuple[int, dict[int, list[tuple[int, int, int]]]]:
-    if len(raw_packet) < 3:
+    if len(raw_packet) < 3 or not raw_packet.startswith(SYNC_MARKER):
         raise ValueError("packet too short")
 
     payload = unstuff(raw_packet[3:])
@@ -196,6 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def decode_one(bin_path: Path, npz_path: Path, strict: bool) -> None:
     arrays, meta = decode_stream(bin_path.read_bytes(), strict=strict)
+    if not meta["decoded_packets"]:
+        raise ValueError("no valid packets decoded")
     npz_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(npz_path, **arrays)
     extra = f" (skipped {meta['skipped_packets']})" if meta["skipped_packets"] else ""
@@ -255,7 +257,7 @@ def main() -> int:
             print(f"FAIL {bin_path}: {exc}")
 
     print(f"\nDone. decoded={ok}, failed={fail}, already-existed={skipped}, total={len(bin_files)}")
-    return 0
+    return 1 if fail else 0
 
 
 if __name__ == "__main__":

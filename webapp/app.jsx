@@ -126,15 +126,23 @@ function App() {
           log('WebSocket connected to sensAI server', 'ok');
         } else if (status === 'ws_disconnected') {
           setWsConnected(false);
+          setSerialStatus('disconnected');
+          setSensorData(null);
           log('WebSocket disconnected', 'sys');
         } else if (status === 'connected') {
           setSerialStatus('connected');
           log(`STM32 connected${detail ? ` (${detail})` : ''}`, 'ok');
         } else if (status === 'disconnected') {
           setSerialStatus('disconnected');
+          setSensorData(null);
+          setAnalyzing(false);
+          clearTimeout(analyzingTimer.current);
           log('Serial port closed', 'sys');
         } else if (status === 'error') {
           setSerialStatus('error');
+          setSensorData(null);
+          setAnalyzing(false);
+          clearTimeout(analyzingTimer.current);
           log('Serial error: ' + detail, 'fail');
         } else if (status === 'infer_error') {
           log('AI error: ' + detail, 'fail');
@@ -190,7 +198,12 @@ function App() {
   };
 
   const handleDisconnect = async () => {
-    await window.SenseAI.disconnectSerial();
+    try {
+      await window.SenseAI.disconnectSerial();
+    } catch (e) {
+      log(e.message, 'fail');
+      return;
+    }
     setSerialStatus('disconnected');
     setRxCount(0);
   };

@@ -11,9 +11,10 @@
  *   window.SenseAI.analyze(sensorData, punchType) → Promise  (REST fallback)
  */
 window.SenseAI = (() => {
-  const BASE = 'http://127.0.0.1:5000';
+  const BASE = window.location.origin;
 
   let _socket = null;
+  let _expectedPunch = "JAB";
   let _onResult     = null;
   let _onStatus     = null;
   let _onSensorData = null;
@@ -33,6 +34,7 @@ window.SenseAI = (() => {
 
     _socket.on('connect', () => {
       console.log('[sensAI] WebSocket connected');
+      _socket.emit('set_punch', { punch: _expectedPunch });
       if (_onStatus) _onStatus('ws_connected');
     });
 
@@ -64,6 +66,7 @@ window.SenseAI = (() => {
   }
 
   function setExpectedPunch(punchType) {
+    _expectedPunch = punchType;
     if (_socket && _socket.connected) {
       _socket.emit('set_punch', { punch: punchType });
     }
@@ -98,7 +101,9 @@ window.SenseAI = (() => {
 
   async function disconnectSerial() {
     const res = await fetch(`${BASE}/disconnect`, { method: 'POST' });
-    return res.json();
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
   }
 
   /*  REST fallback (single-frame, kept for compatibility)  */

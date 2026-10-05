@@ -48,7 +48,7 @@ window.SerialPanel = function SerialPanel({
     form.append('punch', selectedPunch || 'JAB');
 
     try {
-      const res = await fetch('http://127.0.0.1:5000/upload_bin', {
+      const res = await fetch('/upload_bin', {
         method: 'POST',
         body: form,
       });
@@ -179,7 +179,7 @@ window.SerialPanel = function SerialPanel({
 
           <div className="serial-hint">
             ⚠ Requires <strong>server.py</strong> running locally<br />
-            STM32 format:&nbsp; ax,ay,az,gx,gy,gz\n<br />
+            STM32 logger: binary packets (0xFF 0xFF, CRC16)<br />
             Units:&nbsp; m/s² (accel) &nbsp;·&nbsp; °/s (gyro)
           </div>
         </>)}
@@ -308,7 +308,7 @@ window.SerialPanel = function SerialPanel({
           <div className="serial-hint" style={{marginTop:'0.5rem'}}>
             Decodes STM32 logger .bin files using the<br />
             same pipeline as <strong>decode_logger_data.py</strong><br />
-            Expected punch type is taken from the selector above.
+            Expected punch type is taken from the punch selector.
           </div>
         </>)}
 

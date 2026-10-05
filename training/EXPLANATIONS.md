@@ -4,6 +4,23 @@ End-to-end explanation of how raw STM32 binary logs become predictions, with the
 
 ---
 
+The saved results below describe the bundled dataset/checkpoints. They do not
+establish cross-subject or hardware performance. Sensor rates/scales and magnetometer
+byte order are decoder assumptions; the firmware is not included. In particular,
+`recorder/recorder_ui.py` and `sis.py` display accel with a different scale from the
+training decoder. Do not recalibrate one path without checking firmware and retraining.
+
+Recorder captures can be processed without moving them: from the repository root,
+run `python training/decode_logger_data.py recorder/captured_data`, then
+`python training/prepare_dataset.py --data-root recorder/captured_data --out training/dataset-new.npz`.
+Move folder names are case-insensitive; correctness folders remain `correct`/`incorrect`.
+The web app loads `.pt` weights plus the matching dataset scaler. There is no MCU/ONNX
+model export step. Spectrogram export scripts produce images, not deployable models.
+Uploaded files share full-recording preprocessing with training. Live inference estimates
+alignment/filtering on a short window and uses packet-local accel interpolation/holding;
+it needs separate validation on the device. Decoded times use nominal sensor rates,
+not packet timestamps, so skipped packets compress the time axis.
+
 ## 0. Pipeline at a glance
 
 ```
@@ -57,7 +74,7 @@ fitted `scaler_std` is saved with the dataset (`dataset.npz`) so it can be re-ap
 verbatim to any future recording.
 
 **Demo script** (`demo_preprocessing.py`) takes one decoded `.npz` and renders the
-effect of each step on its own subplot row — see §14.
+effect of each step on its own subplot row — see §13.
 
 ---
 
@@ -67,7 +84,7 @@ The MCU writes a custom binary stream: `0xFFFF` sync marker + 1-byte direction +
 
 **Scaling factors** (applied at decode time):
 - Gyro: `8.75e-3` deg/s per LSB → typical ±245 °/s full-scale on LSM6DSL at 250 dps mode.
-- Accel: `9.8e-4` per LSB → values come out roughly in m/s² (about 16× larger than the same data scaled in g; constant linear factor, so the model doesn't care).
+- Accel: `9.8e-4` per LSB → values come out roughly in m/s² (the numerical scale used by the bundled models; its physical calibration needs firmware confirmation).
 - Mag: `1.5e-3` Gauss per LSB.
 
 The batch mode walks `*.bin` files recursively and writes a `.npz` per file with `y_<sensor>` (samples × 3) and `t_<sensor>` (1-D time vector starting at 0 at the sensor's nominal rate: 100/25/10 Hz).
@@ -140,7 +157,7 @@ This converts 156 multi-punch recordings into **1218 individual punch windows**.
 
 By-file, stratified on `(move, correctness)`, 80 / 20 split (967 train / 251 val).
 
-**Why by-file is non-negotiable**: ~8 windows from the same recording share *everything* — person, session, fatigue, strap orientation, recording-day pose. Random per-window splitting would let a model memorise those features and inflate val accuracy by 10–20 percentage points. By-file splitting guarantees the val set tests generalisation across *recording sessions*, which is the closest proxy we have to true cross-subject evaluation.
+**Why by-file is non-negotiable**: ~8 windows from the same recording share *everything* — person, session, fatigue, strap orientation, recording-day pose. Random per-window splitting would let a model memorise those features and inflate val accuracy. By-file splitting prevents overlap of recording files; it does not guarantee different people or independent recording sessions.
 
 **Stratification** preserves per-class proportions across the split: the 2.7:1 correct:incorrect imbalance and the per-move counts are all conserved.
 
@@ -230,9 +247,9 @@ See `runs/move_classifier/plots/comparison_val.png`, `comparison_per_class.png`,
 | HOOK | 86% | 5% each to JAB, CROSS, UPPERCUT |
 | UPPERCUT | 90% | 10% predicted HOOK |
 
-**JAB ↔ CROSS confusion** is the dominant error. Both are straight punches; the only difference is dominant hand (jab = lead, cross = back). The IMU is on one forearm — if it's on the back arm, every cross has a big gyro signal, every jab has little. If it's on the lead arm, the inverse. With recordings mixing both placements, the classes look very similar geometrically. This is a **hardware/recording-protocol issue, not a model issue.**
+**JAB ↔ CROSS confusion** is the dominant error. Both are straight punches; the only difference is dominant hand (jab = lead, cross = back). The IMU is on one forearm — if it's on the back arm, every cross has a big gyro signal, every jab has little. If it's on the lead arm, the inverse. With recordings mixing both placements, the classes look very similar geometrically. This is a possible recording-protocol explanation; hand placement is not established by the stored labels.
 
-**HOOK ↔ UPPERCUT confusion** is the secondary error. Both involve forearm rotation around a non-straight axis. The discriminator is the gravity-relative direction of the swing (horizontal for hook, vertical for uppercut), which our frame-alignment preserves — so this should improve with more data.
+**HOOK ↔ UPPERCUT confusion** is the secondary error. Both involve forearm rotation around a non-straight axis. The discriminator is the gravity-relative direction of the swing (horizontal for hook, vertical for uppercut), which our frame-alignment preserves — but improvement with more data needs evaluation.
 
 ---
 
@@ -248,13 +265,13 @@ This means **80 epochs is too many** for current dataset size; we're saved only 
 
 ### Improvements (in expected impact order)
 
-1. **More data**, especially from more people. The gap between train acc (100%) and val acc (90%) is what 10% extra labelled data would close.
+1. **More data**, especially from more people. Whether additional data closes the gap must be measured.
 2. **Early stopping** at `patience=15` epochs on val accuracy. Saves time and produces a model that's clearly converged.
-3. **Label smoothing** (`CrossEntropyLoss(label_smoothing=0.1)`). Prevents the model from becoming over-confident on training examples it has memorised. Usually 0.5–1 pp val accuracy on small datasets.
+3. **Label smoothing** (`CrossEntropyLoss(label_smoothing=0.1)`). Prevents the model from becoming over-confident on training examples it has memorised. Its effect on this dataset has not been measured.
 4. **Stronger augmentation**: increase rotation range to ±0.35 rad, add mild time-warp (resample window with rate factor uniform in [0.9, 1.1]).
-5. **A smaller DilatedCNN** (halve channel counts) — its 105k params on 967 training samples is ~108 samples per param; closer to 1 sample per param is healthier on this kind of problem.
+5. **A smaller DilatedCNN** (halve channel counts) — its 105k params on 967 training samples is ~108 parameters per training window; closer to 1 sample per param is healthier on this kind of problem.
 6. **Two-sensor setup** to break the JAB/CROSS tie. If you wear an IMU on each wrist, you can tell which hand moved. The current single-strap design fundamentally limits this distinction.
-7. **Ensemble** the best two models (DilatedCNN + CRNN) — averaging logits typically buys 1–2 pp at the cost of inference time. Cheap if you're not deploying to MCU.
+7. **Ensemble** the best two models (DilatedCNN + CRNN) — averaging logits costs inference time; any accuracy gain requires evaluation. Cheap if you're not deploying to MCU.
 
 ### Don't bother with
 
@@ -306,7 +323,7 @@ saves four figures into `preprocessing_demo/`:
 | `hpf_spectrum.png` | Welch PSD of accel before and after the 0.5 Hz HPF — verifies the filter only attenuates sub-Hz energy and leaves the punch band (5–30 Hz) intact. |
 | `amplitude_normalization.png` | Bar chart of the fitted `scaler_std` per channel — visualises why amplitude normalization is needed (gyro stds ≈ 60, accel stds ≈ 7). |
 
-The demo does **not** write to `dataset.npz` and does **not** modify any pipeline
+The demo overwrites figures with the same names in its output directory. It does **not** write to `dataset.npz` and does **not** modify any pipeline
 file — it is read-only over the existing artefacts. Running it before or after
 `train_move.py` has no effect on training.
 

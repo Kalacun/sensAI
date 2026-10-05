@@ -17,15 +17,25 @@ def preberi_pakete(path: str) -> list:
 
     while i < len(raw) - 1:
         if raw[i] == 0xFF and raw[i+1] == 0xFF:
-            j = i + 2
-            while j < len(raw) - 1:
-                if raw[j] == 0xFF and raw[j+1] == 0xFF:
-                    break
-                j += 1
+            j = raw.find(b'\xff\xff', i + 2)
+            if j == -1:
+                j = len(raw)
             
             packet_raw = raw[i+2 : j]
 
-            payload = unstuff_bytes(packet_raw[1:])
+            try:
+                payload = unstuff_bytes(packet_raw[1:])
+            except ValueError:
+                i = j
+                continue
+            if len(payload) < 8:
+                i = j
+                continue
+            expected_size = 8 + struct.unpack_from('<H', payload, 4)[0] + 1
+            if len(payload) < expected_size:
+                i = j
+                continue
+            payload = payload[:expected_size]
 
             received_crc = struct.unpack('<H', payload[-2:])[0]
             comp_crc = crc16(payload[:-2])
@@ -39,17 +49,23 @@ def preberi_pakete(path: str) -> list:
 
             chunks_data = payload[6:-2]
             pos = 0
+            packet_chunks = []
 
             while pos < len(chunks_data):
                 if pos + 4 > len(chunks_data):
+                    packet_chunks = []
                     break
 
                 chunk_id = chunks_data[pos]
                 chunk_size = struct.unpack('<H', chunks_data[pos+1:pos+3])[0] + 1
+                if pos + 4 + chunk_size > len(chunks_data):
+                    packet_chunks = []
+                    break
                 chunk_data = chunks_data[pos+4 : pos+4+chunk_size]
 
-                paketi.append(Paket(id=chunk_id, ts = timestamp, data = np.frombuffer(chunk_data, dtype=np.uint8)))
+                packet_chunks.append(Paket(id=chunk_id, ts = timestamp, data = np.frombuffer(chunk_data, dtype=np.uint8)))
                 pos += 4 + chunk_size
+            paketi.extend(packet_chunks)
             i = j
         else:
             i += 1
@@ -62,6 +78,8 @@ def unstuff_bytes(raw: bytes) -> bytes:
     i = 0
     while i < len(raw):
         if raw[i] == 0xFE:
+            if i + 1 >= len(raw):
+                raise ValueError("dangling stuffing byte")
             result.append(raw[i+1] ^ 0xFE)
             i += 2
         

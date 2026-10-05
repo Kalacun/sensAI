@@ -27,6 +27,12 @@ UNKNOWN_CORRECTNESS = -1
 
 
 def resample_to_grid(t_src: np.ndarray, y_src: np.ndarray, t_grid: np.ndarray) -> np.ndarray:
+    if (t_src.ndim != 1 or y_src.ndim != 2 or len(t_src) != len(y_src)
+            or len(t_src) == 0):
+        raise ValueError("Expected non-empty, matching sensor times and samples")
+    if not (np.isfinite(t_src).all() and np.isfinite(y_src).all()
+            and np.isfinite(t_grid).all()) or np.any(np.diff(t_src) <= 0):
+        raise ValueError("Sensor samples must be finite and times strictly increasing")
     out = np.empty((t_grid.size, y_src.shape[1]), dtype=np.float64)
     for c in range(y_src.shape[1]):
         out[:, c] = np.interp(t_grid, t_src, y_src[:, c])
@@ -69,14 +75,27 @@ def rotation_to_canonical_down(v: np.ndarray) -> np.ndarray:
 
 
 def preprocess(npz_path: Path) -> np.ndarray:
-    """Decoded .npz -> (T, 6) signal at TARGET_HZ in approx physical units (deg/s, g)."""
-    data = np.load(npz_path)
+    """Decoded .npz -> (T, 6), using the decoder's gyro and accel scales."""
+    with np.load(npz_path) as data:
+        return preprocess_arrays(data)
+
+
+def preprocess_arrays(data) -> np.ndarray:
+    """Preprocess a complete decoded recording, before extracting punch windows."""
     t_gyro = data["t_gyro"].astype(np.float64)
     y_gyro = data["y_gyro"].astype(np.float64)
     t_acc = data["t_acc"].astype(np.float64)
     y_acc = data["y_acc"].astype(np.float64)
-
+    if (y_gyro.shape != (len(t_gyro), 3) or y_acc.shape != (len(t_acc), 3)
+            or len(t_gyro) == 0 or not np.isfinite(y_gyro).all()
+            or np.any(np.diff(t_gyro) <= 0)):
+        raise ValueError("Expected non-empty finite 3-axis gyro/accel streams with increasing times")
     acc_on_gyro = resample_to_grid(t_acc, y_acc, t_gyro)
+    return preprocess_signals(y_gyro, acc_on_gyro)
+
+
+def preprocess_signals(y_gyro: np.ndarray, acc_on_gyro: np.ndarray) -> np.ndarray:
+    """Shared alignment/filtering for uniformly sampled training and live signals."""
 
     gravity = estimate_gravity_direction(acc_on_gyro, y_gyro, TARGET_HZ)
     R = rotation_to_canonical_down(gravity)
@@ -134,7 +153,7 @@ def labels_from_path(npz_path: Path, data_root: Path) -> tuple[int, int] | None:
     rel = npz_path.relative_to(data_root)
     if len(rel.parts) < 3:
         return None
-    move_name, subfolder = rel.parts[0], rel.parts[1]
+    move_name, subfolder = rel.parts[0].upper(), rel.parts[1]
     if move_name not in MOVE_TO_INDEX:
         return None
     return MOVE_TO_INDEX[move_name], CORRECTNESS_BY_FOLDER.get(subfolder, UNKNOWN_CORRECTNESS)
@@ -175,6 +194,8 @@ def collect_samples(data_root: Path) -> list[Sample]:
 
 def stratified_split_by_file(samples: list[Sample], val_frac: float, seed: int) -> tuple[list[int], list[int]]:
     """Split BY-FILE so windows from one recording never appear in both train and val."""
+    if not 0 < val_frac < 1:
+        raise ValueError("val_frac must be between 0 and 1 (exclusive)")
     rng = np.random.default_rng(seed)
     by_file: dict[str, list[int]] = {}
     for i, s in enumerate(samples):
@@ -191,6 +212,8 @@ def stratified_split_by_file(samples: list[Sample], val_frac: float, seed: int) 
         files = list(files)
         rng.shuffle(files)
         n_val = int(round(len(files) * val_frac)) if len(files) > 1 else 0
+        if len(files) > 1:
+            n_val = min(len(files) - 1, max(1, n_val))
         for j, src in enumerate(files):
             (val_idx if j < n_val else train_idx).extend(by_file[src])
     return train_idx, val_idx
@@ -203,6 +226,8 @@ def main() -> int:
     parser.add_argument("--val-frac", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+    if not 0 < args.val_frac < 1:
+        parser.error("--val-frac must be between 0 and 1 (exclusive)")
 
     print(f"Scanning {args.data_root.resolve()} …")
     samples = collect_samples(args.data_root)
@@ -216,6 +241,9 @@ def main() -> int:
     sources = np.array([s.source for s in samples])
 
     train_idx, val_idx = stratified_split_by_file(samples, args.val_frac, args.seed)
+    if not train_idx or not val_idx:
+        print("Need non-empty training and validation sets; record at least two files per stratum.")
+        return 1
     train_idx_arr = np.array(train_idx, dtype=np.int64)
     val_idx_arr = np.array(val_idx, dtype=np.int64)
 
@@ -225,9 +253,10 @@ def main() -> int:
     scaler_std = X_train.reshape(-1, X_train.shape[-1]).std(axis=0) + 1e-6
     X_scaled = X / scaler_std
 
-    classes = np.array(list(MOVE_TO_INDEX), dtype=object)
-    channels = np.array(["gx", "gy", "gz", "ax", "ay", "az"], dtype=object)
+    classes = np.array(list(MOVE_TO_INDEX))
+    channels = np.array(["gx", "gy", "gz", "ax", "ay", "az"])
 
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.out,
         X_train=X_scaled[train_idx_arr].astype(np.float32),

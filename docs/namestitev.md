@@ -19,7 +19,7 @@
 
 ## 1. Sistemske zahteve
 
-| Zahteva | Minimalno | Testirano na |
+| Zahteva | Minimalno | Prvotno navedeno okolje* |
 |---------|-----------|--------------|
 | Operacijski sistem | Windows 10, macOS 12, Linux | Windows 11, macOS 14, ArchLinux 7.0.3 |
 | Python | 3.10 | 3.12 |
@@ -27,6 +27,8 @@
 | Brskalnik | Chromium-based, Firefox | Firefox 152.0.0, Chrome 149.0 |
 | Priklop | vsaj 2 USB-A vrati | — |
 | Strojna oprema | STM32 ploščica, micro-USB in mini-USB kabli | — |
+
+*Navedbe prvotnih okolij niso bile ponovno preverjene; minimalne zahteve za konkretno strojno opremo mora potrditi vzdrževalec.*
 
 > **Opomba za Windows:** priporočamo namestitev Pythona iz [python.org](https://www.python.org/downloads/), ne iz Microsoft Store. Med namestitvijo obkljukajte možnost *Add Python to PATH*.
 
@@ -60,7 +62,7 @@ cd ~/sensAI
 
 ## 3. Namestitev Python odvisnosti
 
-Vse odvisnosti so navedene v datoteki `webapp/requirements.txt`. Priporočamo namestitev v virtualno okolje, da ne pride do konfliktov s sistemskim Pythonom.
+Odvisnosti spletnega strežnika so navedene v datoteki `webapp/requirements.txt`. Priporočamo namestitev v virtualno okolje, da ne pride do konfliktov s sistemskim Pythonom.
 
 ### macOS / Linux
 
@@ -88,7 +90,7 @@ python -m venv .venv
 pip install -r webapp\requirements.txt
 ```
 
-Namestitev traja 2–5 minut (prenese se PyTorch in ostale knjižnice, skupaj ~500 MB).
+Čas in velikost namestitve sta odvisna od sistema in različic knjižnic. Spletni vmesnik nalaga skripte in pisave s CDN ter potrebuje internetno povezavo.
 
 **Če ste v dvomih, preverite, ali je namestitev uspela:**
 
@@ -107,15 +109,14 @@ Strežnik (`webapp/server.py`) skrbi za:
 - komunikacijo s spletnim vmesnikom prek WebSocket.
 
 ```bash
-cd webapp
-python server.py
+python webapp/server.py
 ```
 
-Uspešen zagon izgleda takole:
+Ukaz izvajajte iz korena repozitorija. Ob uspešnem zagonu dnevnik vsebuje sporočili:
 
 ```
-* Running on http://127.0.0.1:5000
-* Model loaded: TinyCNN
+Loaded DilatedCNN from ...
+sensAI server running on http://127.0.0.1:5000
 ```
 
 > **Strežnik pustite teči v tem terminalu** ves čas uporabe. Ne zaprite okna.
@@ -134,6 +135,9 @@ Uspešen zagon izgleda takole:
 | **Custom Mode** | Sami izberete kateri udarec boste izvedli |
 
 4. Izberite način in kliknite gumb
+
+Brez STM32 lahko v zavihku **Upload .bin** naložite priloženi posnetek iz `training/data/`.
+Verdikt **CORRECT/WRONG** pomeni ujemanje vrste udarca z zahtevano pri pragu 50 %, ne ocene tehnike izvedbe.
 
 **Indikator stanja (zgornji desni kot):**
 - Siva pika = ploščica še ni priključena
@@ -171,7 +175,9 @@ python webapp/server.py --port /dev/ttyUSB0 --baud 115200
 python webapp/server.py --list-ports
 ```
 
-4. V brskalniku kliknite **↺ Scan**, izberite svojo priključnico iz spustnega seznama in kliknite **Connect STM32**. Indikator v zgornjem kotu postane zelen.
+4. Z argumentom `--port` se strežnik že poveže. Druga možnost je zagon brez `--port`: v brskalniku kliknite **↺ Scan**, izberite priključnico in kliknite **Connect STM32**.
+
+Firmware STM32 ni v tem repozitoriju. Pričakovan je binarni protokol loggerja s sinhronizacijo `0xFF 0xFF`, byte-stuffingom in CRC16, ne besedilni CSV. Podrobnosti so v [opisu pipeline-a](../training/EXPLANATIONS.md).
 
 ---
 
@@ -180,17 +186,20 @@ python webapp/server.py --list-ports
 Modul `recorder/` omogoča zbiranje novih vadbenih posnetkov neposredno iz ploščice. Pripočamo, če menite, da je AI model pomanjkljiv pri nekaterih gibih ali če slabo zaznava nekatere vaše specifične gibe.
 
 ```bash
-cd recorder
-pip install matplotlib  # če še ni nameščeno
-python recorder_ui.py
+python -m pip install -r recorder/requirements.txt
+python recorder/recorder_ui.py --port /dev/ttyACM0 --baud 115200
+# Windows: --port COM3; macOS: --port /dev/cu.usbmodem...
 ```
 
-1. Izberite serijski port in hitrost (115200 baud)
-2. Izberite vrsto udarca (*Hook, Jab, Cross, Uppercut*) in ali je pravilno/nepravilno izveden
-3. Kliknite **Record** in izvedite udarec
-4. Posnetek se shrani v `training/data/<vrsta>/<correct|incorrect>/`
+Recorder potrebuje Tkinter; namestitev preverite z `python -m tkinter`.
 
-> Priporočamo vsaj 20 posnetkov na vrsto udarca za kakovostno izboljševanje modela.
+1. Serijski port in hitrost določite z argumentoma `--port` in `--baud`
+2. Izberite vrsto udarca (*Hook, Jab, Cross, Uppercut*) in ali je pravilno/nepravilno izveden
+3. Kliknite **START RECORDING**, izvedite udarce in kliknite **STOP RECORDING**
+4. Posnetek se shrani v `recorder/captured_data/<Udarec>/<correct|incorrect>/`
+5. Za dekodiranje in pripravo nabora sledite [README](../README.md#treniranje).
+
+> Za delitev podatkov potrebujete več ločenih posnetkov na vrsto/pravilnost. Več podatkov samo po sebi ne zagotavlja boljše kakovosti; potrebna je ločena evalvacija.
 
 ---
 
@@ -225,18 +234,13 @@ Port je zaseden (npr. odprt v drugem programu). Zaprite vse ostale programe, ki 
 
 - Preverite, da strežnik teče (terminal ne sme biti zaprt)
 - Preverite, da je STM32 priključen in da ste kliknili **Connect STM32** v vmesniku
-- Na macOS podajte port direktno prek `--port` argumenta pri zagonu strežnika (razdelek 6), ne prek spustnega menija v brskalniku
+- Če navideznega porta simulatorja ni na seznamu, podajte pot prek `--port`; za fizično ploščico je na voljo tudi **Scan**
 
 ---
 
 ### `torch.nn` napaka pri zagonu strežnika
 
-Model še ni bil treniran. Zaženite:
-```bash
-cd training
-python train_move.py
-```
-Treniranje traja 3–10 minut (odvisno od količine podatkov).
+Priložene uteži so že naučene. Preverite celotno napako, namestitev `webapp/requirements.txt`, datoteko `training/dataset.npz` in uteži v `training/runs/move_classifier/weights/`. Izbrana arhitektura (`--model`) mora ustrezati utežem (`--weights`), skaler (`--dataset`) pa naboru, na katerem je bil model naučen.
 
 ---
 

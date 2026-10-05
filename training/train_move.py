@@ -101,6 +101,8 @@ def count_params(model: nn.Module) -> int:
 
 
 def train_one(name, model, train_loader, val_loader, epochs, lr, device):
+    if epochs < 1 or len(train_loader) == 0 or len(val_loader) == 0:
+        raise ValueError("Training requires positive epochs and non-empty train/validation loaders")
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
@@ -139,7 +141,7 @@ def train_one(name, model, train_loader, val_loader, epochs, lr, device):
         history["val_acc"].append(vc / vn)
         history["lr"].append(opt.param_groups[0]["lr"])
 
-        if history["val_acc"][-1] > best_val_acc:
+        if best_state is None or history["val_acc"][-1] > best_val_acc:
             best_val_acc = history["val_acc"][-1]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
@@ -245,7 +247,7 @@ def plot_per_class(results, classes, out_path):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dataset", type=Path, default=Path("dataset.npz"))
-    parser.add_argument("--model", default="all",
+    parser.add_argument("--model", default="all", choices=[*MOVE_MODELS, "all"],
                         help="MLP / TinyCNN / DilatedCNN / CRNN / all")
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -253,6 +255,8 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/move_classifier"))
     args = parser.parse_args()
+    if args.epochs < 1 or args.batch_size < 1 or not np.isfinite(args.lr) or args.lr <= 0:
+        parser.error("--epochs, --batch-size and --lr must be positive")
 
     data = np.load(args.dataset, allow_pickle=True)
     X_train = data["X_train"]
@@ -261,6 +265,8 @@ def main() -> int:
     y_val = data["y_move_val"]
     classes = [str(c) for c in data["move_classes"]]
     n_classes = len(classes)
+    if not len(X_train) or not len(X_val):
+        parser.error("Dataset must contain non-empty training and validation sets")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     weights_dir = args.out_dir / "weights"

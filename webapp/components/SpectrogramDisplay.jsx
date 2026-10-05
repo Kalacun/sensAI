@@ -3,7 +3,7 @@
 */
 
 (function () {
-  //  STFT helpers (mirrors make_spectrograms.py) 
+  // STFT display of raw samples; model training uses preprocessed windows.
   const FS      = 100;
   const NPERSEG = 32;
   const NOVERLAP= 28;   // hop = 4
@@ -53,10 +53,12 @@
 
   /** Paint an RGB spectrogram onto a canvas.*/
   function renderSpec(canvas, windowData, channelIndices) {
-    if (!windowData || windowData.length < 100 * 6) return;
+    if (!canvas || !windowData || windowData.length !== 100
+        || !windowData.every(row => Array.isArray(row) && row.length === 6
+          && row.every(Number.isFinite))) return false;
     const signals = channelIndices.map(c => {
       const s = new Float32Array(100);
-      for (let t = 0; t < 100; t++) s[t] = windowData[t * 6 + c];
+      for (let t = 0; t < 100; t++) s[t] = windowData[t][c];
       return s;
     });
     const specs  = signals.map(stftMag);
@@ -78,6 +80,7 @@
       }
     }
     ctx.putImageData(img, 0, 0);
+    return true;
   }
 
   // Component 
@@ -90,13 +93,14 @@
     const [animClass,  setAnimClass]  = useState('');
 
     useEffect(() => {
-      if (!result || !windowData) return;
+      if (!result || !windowData) { setHasSpec(false); return; }
       const isOk = result.verdict === 'CORRECT';
-      renderSpec(gyroRef.current,  windowData, [0, 1, 2]);
-      renderSpec(accelRef.current, windowData, [3, 4, 5]);
-      setHasSpec(true);
+      const gyroDrawn = renderSpec(gyroRef.current, windowData, [3, 4, 5]);
+      const accDrawn = renderSpec(accelRef.current, windowData, [0, 1, 2]);
+      setHasSpec(gyroDrawn && accDrawn);
       setAnimClass(isOk ? 'spec-anim-correct' : 'spec-anim-wrong');
-      setTimeout(() => setAnimClass(''), 900);
+      const timer = setTimeout(() => setAnimClass(''), 900);
+      return () => clearTimeout(timer);
     }, [result, windowData]);
 
     const MOVES = ['JAB', 'CROSS', 'HOOK', 'UPPERCUT'];
@@ -125,8 +129,8 @@
           {/* Canvas pair */}
           <div className="spec-canvases">
             {[
-              { ref: gyroRef,  label: 'Gyroscope',     rgb: 'R=ωx  G=ωy  B=ωz', channels: [0,1,2] },
-              { ref: accelRef, label: 'Accelerometer', rgb: 'R=ax  G=ay  B=az',  channels: [3,4,5] },
+              { ref: gyroRef,  label: 'Gyroscope',     rgb: 'R=ωx  G=ωy  B=ωz' },
+              { ref: accelRef, label: 'Accelerometer', rgb: 'R=ax  G=ay  B=az' },
             ].map(({ ref, label, rgb }) => (
               <div className="spec-canvas-wrap" key={label}>
                 <div className="spec-canvas-label">
@@ -164,7 +168,7 @@
           )}
 
           <div className="prob-section">
-            <div className="prob-title">Model confidence</div>
+            <div className="prob-title">Model confidence · CORRECT = requested type matched (≥50%); technique is not assessed.</div>
             {MOVES.map(move => {
               const p          = probs[move] ?? 0;
               const pct        = Math.round(p * 100);

@@ -1,8 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import argparse
 import os
-import time
-import threading
 import struct
 import numpy as np
 from datetime import datetime
@@ -18,6 +17,7 @@ NAMES = {1: "Gyroscope", 2: "Accelerometer", 3: "Magnetometer"}
 MOVES = ["Hook", "Jab", "Cross", "Uppercut"]
 TYPES = ["correct", "incorrect"]
 PORT = "/dev/ttyACM0"
+BAUD = 115200
 
 
 class MatplotGraph(ttk.Frame):
@@ -71,7 +71,7 @@ class MatplotGraph(ttk.Frame):
             self.canvas.draw()
             return
         
-        d = data[start_idx:end_idx] if start_idx and end_idx else data
+        d = data[start_idx:end_idx]
         t = np.arange(len(d)) / f_vz
         
         colors = ['blue', 'magenta', 'yellow']
@@ -101,7 +101,7 @@ class RecordTab(ttk.Frame):
         super().__init__(parent)
         self.serial = None
         self.recording = False
-        self.thread = None
+        self.poll_id = None
         self.file = None
         self.sample_count = 0
         
@@ -153,7 +153,7 @@ class RecordTab(ttk.Frame):
         path = os.path.join(base, move, typ)
         os.makedirs(path, exist_ok=True)
         
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         short = "c" if typ == "correct" else "i"
         name = f"output_{ts}_{move[:2]}{short}.bin"
         return os.path.join(path, name)
@@ -187,42 +187,67 @@ class RecordTab(ttk.Frame):
         except Exception:
             pass
     
+    def drain_packets(self):
+        for packet in self.serial.get_all():
+            self.parse_packet(packet)
+            self.file.write(b'\xff\xff' + packet)
+            self.sample_count += 1
+
     def record_loop(self):
-        while self.recording:
-            packets = self.serial.get_all()
-            for p in packets:
-                self.parse_packet(p)
-                if self.file:
-                    self.file.write(b'\xff\xff' + p)
-                self.sample_count += 1
-            if packets:
-                self.after(0, self.update_ui)
-            time.sleep(0.05)
-    
+        if not self.recording:
+            return
+        try:
+            self.drain_packets()
+        except OSError as exc:
+            self.stop()
+            messagebox.showerror("Error", f"Cannot write recording: {exc}")
+            return
+        self.update_ui()
+        if not self.serial.running:
+            error = self.serial.error
+            self.stop()
+            if error:
+                messagebox.showerror("Error", error)
+            return
+        self.poll_id = self.after(50, self.record_loop)
+
     def start(self):
         try:
-            self.serial = SerialReader(PORT, 115200)
+            self.serial = SerialReader(PORT, BAUD)
             self.serial.start()
         except Exception as e:
+            self.serial = None
             messagebox.showerror("Error", f"Cannot open {PORT}: {e}")
             return
         
-        self.file = open(self.get_path(), 'wb')
+        try:
+            self.file = open(self.get_path(), 'xb')
+        except OSError as exc:
+            self.serial.stop()
+            self.serial = None
+            messagebox.showerror("Error", f"Cannot create recording: {exc}")
+            return
         self.recording = True
         self.sample_count = 0
         self.sensor_data = {1: [], 2: [], 3: []}
         
-        self.thread = threading.Thread(target=self.record_loop, daemon=True)
-        self.thread.start()
-        
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
         self.status.config(text="Recording...")
+        self.record_loop()
     
     def stop(self):
         self.recording = False
+        if self.poll_id is not None:
+            self.after_cancel(self.poll_id)
+            self.poll_id = None
         if self.serial:
             self.serial.stop()
+            try:
+                if self.file:
+                    self.drain_packets()
+            except OSError as exc:
+                messagebox.showerror("Error", f"Cannot finish recording: {exc}")
             self.serial = None
         if self.file:
             self.file.close()
@@ -267,7 +292,7 @@ class RecordTab(ttk.Frame):
                 x = 50 + (i / max(n - 1, 1)) * (w - 60)
                 y = h - 30 - ((float(all_samples[i, ch]) - ymin) / (ymax - ymin)) * (h - 60)
                 coords.extend([x, y])
-            if coords:
+            if len(coords) >= 4:
                 canvas.create_line(coords, fill=colors[ch], width=1)
 
 
@@ -409,6 +434,7 @@ class App:
         self.root.title("Data Recorder - Martial Arts Training")
         self.root.geometry("1000x750")
         self.root.minsize(800, 600)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
         
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -421,8 +447,20 @@ class App:
         
         self.view_tab.refresh_files()
 
+    def close(self):
+        self.record_tab.stop()
+        self.root.destroy()
+
 
 def main():
+    global PORT, BAUD
+    parser = argparse.ArgumentParser(description="STM32 binary recorder")
+    parser.add_argument("--port", default=PORT)
+    parser.add_argument("--baud", type=int, default=BAUD)
+    args = parser.parse_args()
+    if args.baud <= 0:
+        parser.error("--baud must be positive")
+    PORT, BAUD = args.port, args.baud
     root = tk.Tk()
     App(root)
     root.mainloop()

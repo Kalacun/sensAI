@@ -1,6 +1,8 @@
-import serial
-import threading
+import logging
 import queue
+import threading
+
+import serial
 
 
 class SerialReader:
@@ -12,68 +14,56 @@ class SerialReader:
         self.running = False
         self.data_queue = queue.Queue()
         self.bytes_received = 0
+        self.error = None
 
     def start(self):
-        self.serial = serial.Serial(
-            port=self.port,
-            baudrate=self.baudrate,
-            timeout=0.1
-        )
-        self.serial.reset_input_buffer()
+        self.serial = serial.Serial(self.port, self.baudrate, timeout=0.1)
+        try:
+            self.serial.reset_input_buffer()
+        except (serial.SerialException, OSError):
+            self.serial.close()
+            raise
         self.running = True
         self.bytes_received = 0
+        self.error = None
         self.thread = threading.Thread(target=self._read_loop, daemon=True)
         self.thread.start()
 
     def _read_loop(self):
         buffer = bytearray()
-        while self.running:
-            try:
-                if self.serial.in_waiting > 0:
-                    data = self.serial.read(self.serial.in_waiting)
-                    buffer.extend(data)
-                    self.bytes_received += len(data)
-                    
-                    if len(buffer) > 10000:
-                        buffer = buffer[-5000:]
-                
-                while len(buffer) >= 4:
-                    start = -1
-                    for i in range(len(buffer) - 1):
-                        if buffer[i] == 0xff and buffer[i+1] == 0xff:
-                            start = i
-                            break
-                    
+        sync = b"\xff\xff"
+        try:
+            while self.running:
+                # A blocking read avoids spinning a CPU core while the port is idle.
+                data = self.serial.read(self.serial.in_waiting or 1)
+                buffer.extend(data)
+                self.bytes_received += len(data)
+                while True:
+                    start = buffer.find(sync)
                     if start == -1:
-                        buffer = bytearray()
+                        buffer = buffer[-1:]  # preserve a split sync marker
                         break
-                    
-                    if start > 0:
-                        buffer = buffer[start:]
-                    
-                    if len(buffer) < 4:
-                        break
-                    
-                    end = -1
-                    for i in range(2, len(buffer) - 1):
-                        if buffer[i] == 0xff and buffer[i+1] == 0xff:
-                            end = i
-                            break
-                    
+                    del buffer[:start]
+                    end = buffer.find(sync, 2)
                     if end == -1:
                         break
-                    
-                    packet = bytes(buffer[2:end])
-                    buffer = buffer[end:]
-                    self.data_queue.put(packet)
-                    
-            except Exception:
-                pass
+                    self.data_queue.put(bytes(buffer[2:end]))
+                    del buffer[:end]
+        except (serial.SerialException, OSError) as exc:
+            self.error = str(exc)
+            logging.getLogger(__name__).error("Serial recording stopped: %s", exc)
+        finally:
+            # A recording need not end with a second marker. Keep the last packet,
+            # including any truncated bytes, for the offline decoder to validate.
+            if buffer.startswith(sync) and len(buffer) > 2:
+                self.data_queue.put(bytes(buffer[2:]))
+            self.running = False
+            self.serial.close()
 
     def stop(self):
         self.running = False
-        if self.serial and self.serial.is_open:
-            self.serial.close()
+        if self.thread:
+            self.thread.join()  # read timeout is 0.1 s; finish before closing the file
 
     def get_all(self):
         packets = []
@@ -81,5 +71,4 @@ class SerialReader:
             try:
                 packets.append(self.data_queue.get_nowait())
             except queue.Empty:
-                break
-        return packets
+                return packets

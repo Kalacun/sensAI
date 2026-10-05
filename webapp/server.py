@@ -18,7 +18,7 @@ Run:
     python server.py --list-ports                        # discover ports
 
 Dependencies:
-    pip install flask flask-socketio flask-cors pyserial numpy torch scipy eventlet
+    pip install -r requirements.txt
 """
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ import serial
 import serial.tools.list_ports
 import torch
 from flask import Flask, jsonify, request, send_from_directory
-from flask_cors import CORS
 from flask_socketio import SocketIO
 
 #  resolve training/ so imports and default paths work from any cwd
@@ -54,19 +53,20 @@ _sys.path.insert(0, str(_TRAINING_DIR))
 from decode_logger_data import ARRAY_LAYOUT, ACC_ID, GYRO_ID, decode_packet, decode_stream
 from models import MOVE_MODELS
 from prepare_dataset import (
-    HPF_HZ,
     TARGET_HZ,
     WINDOW_LEN,
-    estimate_gravity_direction,
-    highpass,
-    rotation_to_canonical_down,
+    preprocess_arrays,
+    preprocess_signals,
+    resample_to_grid,
+    detect_peaks,
+    extract_window,
 )
 
 #  constants
 MOVE_CLASSES = ["JAB", "CROSS", "HOOK", "UPPERCUT"]
 
 # Minimum samples between two detected punches (avoids double-triggering).
-# 0.4 s × 100 Hz = 40 samples.
+# 0.5 s × 100 Hz = 50 samples.
 PEAK_MIN_DIST = int(0.5 * TARGET_HZ)
 
 # Peak threshold: gyro_magnitude must exceed mean + N × std of the buffer.
@@ -80,33 +80,16 @@ ACCEL_GATE_MS2 = 20.0
 # How many samples to keep in the rolling buffer (3 s @ 100 Hz).
 BUFFER_LEN = int(3.0 * TARGET_HZ)
 
-FEEDBACK = {
-    ("JAB",      True):  "Clean jab — good snap and retraction.",
-    ("JAB",      False): "Jab needs work — watch your retraction speed and wrist alignment.",
-    ("CROSS",    True):  "Solid cross — good hip rotation and extension.",
-    ("CROSS",    False): "Cross needs work — drive from the hip, don't arm-punch.",
-    ("HOOK",     True):  "Nice hook — elbow stayed level, torso led the arc.",
-    ("HOOK",     False): "Hook needs work — keep the elbow at 90° and lead with the hip.",
-    ("UPPERCUT", True):  "Strong uppercut — good leg drive and compact elbow.",
-    ("UPPERCUT", False): "Uppercut needs work — use your legs and keep the elbow tight.",
-}
-ISSUES = {
-    ("JAB",      False): ["slow retraction", "wrist misalignment"],
-    ("CROSS",    False): ["arm-only punch", "insufficient hip rotation"],
-    ("HOOK",     False): ["dropped elbow", "shoulder-led arc"],
-    ("UPPERCUT", False): ["no leg drive", "elbow flaring"],
-}
-
 #  Flask / Socket.IO app
 _FRONTEND_DIR = Path(__file__).resolve().parent
 
-app = Flask(__name__, static_folder=str(_FRONTEND_DIR), static_url_path="")
-app.config["SECRET_KEY"] = "sensai-secret"
-CORS(app, resources={r"/*": {"origins": "*"}})
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+socketio = SocketIO(app, async_mode="threading")
 
 # shared state (protected by a threading.Lock where mutated)
 _lock = threading.Lock()
+_serial_control_lock = threading.Lock()
 
 model:      torch.nn.Module | None = None
 scaler_std: np.ndarray       | None = None
@@ -115,8 +98,8 @@ device = torch.device("cpu")
 # Rolling buffer: deque of (ax, ay, az, gx, gy, gz) float tuples.
 _buffer: deque[tuple] = deque(maxlen=BUFFER_LEN)
 
-# Timestamp of the last emitted punch result (epoch seconds).
-_last_punch_ts: float = 0.0
+# Absolute sample index of the last emitted peak.
+_last_punch_sample: int = -WINDOW_LEN
 
 # Current expected punch type (set by the browser via /set_punch).
 _expected_punch: str = "JAB"
@@ -145,98 +128,77 @@ _samples_ok: int = 0
 def load_model(model_name: str, weights_path: Path, dataset_path: Path) -> None:
     global model, scaler_std, device
 
+    next_device = torch.device("cpu")
     if torch.cuda.is_available():
-        device = torch.device("cuda")
+        next_device = torch.device("cuda")
     elif torch.backends.mps.is_available():
-        device = torch.device("mps")
+        next_device = torch.device("mps")
 
-    model = MOVE_MODELS[model_name](n_classes=len(MOVE_CLASSES))
-    state = torch.load(weights_path, map_location=device, weights_only=True)
-    model.load_state_dict(state)
-    model.to(device)
-    model.eval()
+    # Load only numeric metadata; the bundled dataset also has legacy object arrays.
+    with np.load(dataset_path, allow_pickle=False) as data:
+        next_scaler = data["scaler_std"].astype(np.float32)
+        if int(data["window_len"]) != WINDOW_LEN or float(data["target_hz"]) != TARGET_HZ:
+            raise ValueError("Dataset sampling rate/window length does not match the model")
+    if next_scaler.shape != (6,) or not np.isfinite(next_scaler).all() or np.any(next_scaler <= 0):
+        raise ValueError("scaler_std must contain six positive finite values")
+
+    next_model = MOVE_MODELS[model_name](n_classes=len(MOVE_CLASSES))
+    state = torch.load(weights_path, map_location="cpu", weights_only=True)
+    next_model.load_state_dict(state)
+    next_model.to(next_device).eval()
+    model, scaler_std, device = next_model, next_scaler, next_device
     log.info("Loaded %s from %s", model_name, weights_path)
-
-    data = np.load(dataset_path, allow_pickle=True)
-    scaler_std = data["scaler_std"].astype(np.float32)
     log.info("scaler_std: %s", np.round(scaler_std, 3).tolist())
 
 
 # preprocessing
 
 def _preprocess_window(raw_window: np.ndarray) -> np.ndarray:
-    """(WINDOW_LEN, 6) raw float64 → (WINDOW_LEN, 6) preprocessed float32.
+    """Live window [ax,ay,az,gx,gy,gz] -> model channels [gx,gy,gz,ax,ay,az].
 
-    Mirrors prepare_dataset.preprocess() but operates on an already-uniform
-    100 Hz buffer (no resampling needed — serial samples arrive at ~100 Hz).
+    Uses the same transforms as training, but estimates them on a live window
+    rather than a full recording. Live accuracy needs separate validation.
     """
-    gyro = raw_window[:, 3:6].copy()   # gx gy gz  (°/s)
-    acc  = raw_window[:, 0:3].copy()   # ax ay az  (m/s²)
-
-    # Frame alignment: rotate so static gravity → (0, 0, 1).
-    gravity = estimate_gravity_direction(acc, gyro, TARGET_HZ)
-    R = rotation_to_canonical_down(gravity)
-    gyro = gyro @ R.T
-    acc  = acc  @ R.T
-
-    # Gyro bias removal.
-    gyro -= gyro.mean(axis=0, keepdims=True)
-
-    # High-pass filter on accel to remove residual gravity / slow drift.
-    if len(acc) > 30:
-        acc = highpass(acc, HPF_HZ, TARGET_HZ)
-    else:
-        acc -= acc.mean(axis=0, keepdims=True)
-
-    signal = np.concatenate([gyro, acc], axis=1).astype(np.float32)
-
-    # Scale by training-set std.
-    if scaler_std is not None:
-        signal = signal / scaler_std
-
-    return signal
+    signal = preprocess_signals(raw_window[:, 3:6], raw_window[:, :3])
+    return (signal.astype(np.float32) / scaler_std).astype(np.float32)
 
 
-def _run_inference(window: np.ndarray) -> dict:
-    """Preprocess window and run the classifier. Returns a result dict."""
-    processed = _preprocess_window(window)
-    x = torch.from_numpy(processed).unsqueeze(0).to(device)   # (1, 100, 6)
-
+def _run_inference(window: np.ndarray, expected: str | None = None,
+                   processed: np.ndarray | None = None) -> dict:
+    """Classify a window; CORRECT means it matches the requested punch type."""
+    if processed is None:
+        processed = _preprocess_window(window)
+    x = torch.from_numpy(np.asarray(processed, dtype=np.float32)).unsqueeze(0).to(device)
     with torch.no_grad():
-        logits = model(x)
-        probs  = torch.softmax(logits, dim=1)[0].cpu().numpy()
-
-    pred_idx       = int(probs.argmax())
+        probs = torch.softmax(model(x), dim=1)[0].cpu().numpy()
+    pred_idx = int(probs.argmax())
     punch_detected = MOVE_CLASSES[pred_idx]
-    confidence     = int(round(float(probs[pred_idx]) * 100))
-
-    with _lock:
-        expected = _expected_punch
-
-    is_correct = (punch_detected == expected) and (confidence >= 50)
-    verdict    = "CORRECT" if is_correct else "WRONG"
-
-    feedback = FEEDBACK.get((expected, is_correct), "")
-    issues   = ISSUES.get((expected, is_correct), [])
-
+    confidence = int(round(float(probs[pred_idx]) * 100))
+    if expected is None:
+        with _lock:
+            expected = _expected_punch
+    is_correct = punch_detected == expected and float(probs[pred_idx]) >= 0.5
+    if is_correct:
+        feedback = f"Detected {punch_detected}, matching the requested punch."
+    else:
+        feedback = f"Expected {expected}; detected {punch_detected} ({confidence}% confidence)."
     return {
-        "verdict":        verdict,
-        "confidence":     confidence,
+        "verdict": "CORRECT" if is_correct else "WRONG",
+        "confidence": confidence,
         "punch_detected": punch_detected,
-        "feedback":       feedback,
-        "issues":         issues,
-        "all_probs":      {cls: float(f"{p:.3f}") for cls, p in zip(MOVE_CLASSES, probs)},
-        # send raw window back so the browser can render the spectrogram
-        "window_data":    window.tolist(),
+        "expected_punch": expected,
+        "feedback": feedback + " This model does not assess technique quality.",
+        "issues": [],
+        "all_probs": {cls: float(p) for cls, p in zip(MOVE_CLASSES, probs)},
+        "window_data": window.tolist(),  # rows of [ax,ay,az,gx,gy,gz]
     }
 
 
 # peak detection on rolling buffer
 
 def _maybe_detect_and_infer() -> None:
-    """Called after every new sample. Detects a punch peak in the buffer and,
-    if one is found and enough time has elapsed, runs inference and broadcasts."""
-    global _last_punch_ts
+    """Called after each packet; classify complete windows with sample-based deduplication."""
+    global _last_punch_sample
 
     with _lock:
         buf_snap = list(_buffer)   # snapshot so we don't hold the lock during inference
@@ -267,12 +229,6 @@ def _maybe_detect_and_infer() -> None:
     if search_region.max() < threshold:
         return   # no punch activity
 
-    # Enforce minimum time between results to avoid flooding.
-    now = time.time()
-    if now - _last_punch_ts < PEAK_MIN_DIST / TARGET_HZ:
-        return
-    _last_punch_ts = now
-
     # Extract the window centred on the peak.
     rel_peak = int(search_region.argmax()) + half // 2   # index in `recent`
     abs_peak = len(arr) - WINDOW_LEN + rel_peak
@@ -282,11 +238,15 @@ def _maybe_detect_and_infer() -> None:
     if start < 0 or end > len(arr):
         return   # peak too close to buffer edge
 
+    peak_sample = _samples_ok - len(arr) + abs_peak
+    if peak_sample - _last_punch_sample < PEAK_MIN_DIST:
+        return
     window = arr[start:end]
 
     # Run inference in the same thread (fast on CPU for small models).
     try:
         result = _run_inference(window)
+        _last_punch_sample = peak_sample
         socketio.emit("punch_result", result)
         log.info("Punch: %s (%d%%) → %s", result['punch_detected'], result['confidence'], result['verdict'])
     except Exception as exc:
@@ -298,54 +258,46 @@ def _maybe_detect_and_infer() -> None:
 
 def _serial_reader(port_name: str, baud: int) -> None:
     global _serial_port
-    log.info("Opening %s @ %d baud …", port_name, baud)
+    ser = None
     try:
-        ser = serial.Serial(port_name, baud, timeout=1)
+        log.info("Opening %s @ %d baud …", port_name, baud)
+        ser = serial.Serial(port_name, baud, timeout=0.1)
         _serial_port = ser
-    except serial.SerialException as exc:
-        log.error("FAILED to open port: %s", exc)
-        socketio.emit("serial_status", {"status": "error", "message": str(exc)})
-        return
-
-    log.info("Serial port open. Emitting connected status…")
-    socketio.emit("serial_status", {"status": "connected", "port": port_name})
-    log.info("Connected to %s", port_name)
-
-    bytes_received = 0
-    packets_decoded = 0
-    last_log_t = time.monotonic()
-
-    while _serial_running.is_set():
-        try:
+        if not _serial_running.is_set():
+            return
+        socketio.emit("serial_status", {"status": "connected", "port": port_name})
+        while _serial_running.is_set():
             chunk = ser.read(ser.in_waiting or 1)
-        except serial.SerialException as exc:
-            log.error("Read error: %s", exc)
-            socketio.emit("serial_status", {"status": "error", "message": str(exc)})
-            break
+            if chunk:
+                _handle_stream_bytes(chunk)
+    except (serial.SerialException, OSError, ValueError) as exc:
+        log.error("Serial error: %s", exc)
+        socketio.emit("serial_status", {"status": "error", "message": str(exc)})
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except (serial.SerialException, OSError):
+                log.exception("Could not close serial port")
+        _serial_port = None
+        _serial_running.clear()
+        socketio.emit("serial_status", {"status": "disconnected"})
 
-        if not chunk:
-            continue
 
-        bytes_received += len(chunk)
-        packets_decoded += _handle_stream_bytes(chunk)
-
-        now = time.monotonic()
-        if now - last_log_t >= 5.0:
-            log.debug(
-                "Serial throughput: %d bytes, %d packets in last 5 s  |  buffer=%d  samples=%d",
-                bytes_received, packets_decoded, len(_buffer), _samples_ok,
-            )
-            bytes_received = 0
-            packets_decoded = 0
-            last_log_t = now
-
-    try:
-        ser.close()
-    except Exception:
-        pass
-    _serial_port = None
-    socketio.emit("serial_status", {"status": "disconnected"})
-    log.info("Port closed.")
+def _start_serial(port_name: str, baud: int) -> bool:
+    global _serial_thread, _stream_buf, _last_accel, _samples_ok, _last_punch_sample
+    with _serial_control_lock:
+        if _serial_thread is not None and _serial_thread.is_alive():
+            return False
+        _buffer.clear()
+        _stream_buf = bytearray()
+        _last_accel = [0.0, 0.0, 0.0]
+        _samples_ok = 0
+        _last_punch_sample = -WINDOW_LEN
+        _serial_running.set()
+        _serial_thread = threading.Thread(target=_serial_reader, args=(port_name, baud), daemon=True)
+        _serial_thread.start()
+        return True
 
 
 _SYNC = b"\xff\xff"
@@ -356,11 +308,6 @@ def _handle_stream_bytes(chunk: bytes) -> int:
     Returns the number of packets successfully decoded."""
     global _stream_buf
     _stream_buf.extend(chunk)
-
-    # Trim runaway buffer (sync marker never found in a long window → corrupt data).
-    if len(_stream_buf) > _MAX_STREAM_BUF:
-        idx = _stream_buf.find(_SYNC, 1)
-        _stream_buf = _stream_buf[idx:] if idx != -1 else bytearray()
 
     decoded = 0
     while True:
@@ -376,6 +323,8 @@ def _handle_stream_bytes(chunk: bytes) -> int:
         # Find the next sync marker to know where this packet ends.
         next_idx = _stream_buf.find(_SYNC, 2)
         if next_idx == -1:
+            if len(_stream_buf) > _MAX_STREAM_BUF:
+                _stream_buf = _stream_buf[-1:]
             break   # packet not yet complete
 
         raw_packet = bytes(_stream_buf[:next_idx])
@@ -400,15 +349,15 @@ def _handle_binary_packet(raw_packet: bytes) -> bool:
     gyro_samples = chunks.get(GYRO_ID, [])
     acc_samples  = chunks.get(ACC_ID,  [])
 
-    if not gyro_samples:
-        return False
-
     gyro_scale = ARRAY_LAYOUT[GYRO_ID]["scale"]
     acc_scale  = ARRAY_LAYOUT[ACC_ID]["scale"]
 
     if acc_samples:
         last_raw = acc_samples[-1]
         _last_accel = [v * acc_scale for v in last_raw]
+
+    if not gyro_samples:
+        return bool(acc_samples)
 
     ax, ay, az = _last_accel
 
@@ -448,6 +397,28 @@ def _handle_binary_packet(raw_packet: bytes) -> bool:
 
 #  REST endpoints
 
+@app.before_request
+def check_origin():
+    # The browser is served by this app; external sites must not control its serial port.
+    origin = request.headers.get("Origin")
+    if request.method == "POST" and origin and origin.rstrip("/") != request.host_url.rstrip("/"):
+        return jsonify({"error": "Cross-origin requests are not allowed"}), 403
+
+
+@app.route("/<path:filename>")
+def frontend_asset(filename):
+    from flask import abort
+    path = (_FRONTEND_DIR / filename).resolve()
+    if not path.is_relative_to(_FRONTEND_DIR):
+        abort(404)
+    allowed = {"index.html", "app.jsx", "styles.css", "lib/ai.js"}
+    if filename not in allowed and not (
+        path.parent == _FRONTEND_DIR / "components" and path.suffix == ".jsx"
+    ) and not (path.parent == _FRONTEND_DIR / "assets/gifs" and path.suffix == ".gif"):
+        abort(404)
+    return send_from_directory(_FRONTEND_DIR, filename)
+
+
 @app.route("/")
 def index():
     return send_from_directory(_FRONTEND_DIR, "index.html")
@@ -457,7 +428,7 @@ def index():
 def health():
     return jsonify({
         "status":       "ok",
-        "model_loaded": model is not None,
+        "model_loaded": model is not None and scaler_std is not None,
         "serial_open":  _serial_port is not None and _serial_port.is_open,
         "buffer_size":  len(_buffer),
     })
@@ -474,45 +445,43 @@ def list_ports():
 
 @app.route("/connect", methods=["POST"])
 def connect_serial():
-    global _serial_thread
-    body = request.get_json(force=True)
-    port_name = body.get("port", "")
-    baud      = int(body.get("baud", 115200))
-
-    if not port_name:
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON object"}), 400
+    port_name = body.get("port")
+    baud = body.get("baud", 115200)
+    if not isinstance(port_name, str) or not port_name.strip():
         return jsonify({"error": "port is required"}), 400
-
-    if _serial_running.is_set():
-        return jsonify({"error": "already connected — disconnect first"}), 400
-
-    _buffer.clear()
-    global _stream_buf, _last_accel, _samples_ok
-    _stream_buf = bytearray()
-    _last_accel = [0.0, 0.0, 0.0]
-    _samples_ok = 0
-    _serial_running.set()
-    _serial_thread = threading.Thread(
-        target=_serial_reader, args=(port_name, baud), daemon=True
-    )
-    _serial_thread.start()
+    try:
+        if isinstance(baud, bool) or isinstance(baud, float):
+            raise ValueError
+        baud = int(baud)
+        if baud <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        return jsonify({"error": "baud must be a positive integer"}), 400
+    if not _start_serial(port_name, baud):
+        return jsonify({"error": "already connected or stopping — disconnect first"}), 409
     return jsonify({"status": "connecting", "port": port_name, "baud": baud})
 
 
 @app.route("/disconnect", methods=["POST"])
 def disconnect_serial():
-    _serial_running.clear()
-    if _serial_port and _serial_port.is_open:
-        try:
-            _serial_port.close()
-        except Exception:
-            pass
+    with _serial_control_lock:
+        _serial_running.clear()
+        if _serial_thread is not None:
+            _serial_thread.join(timeout=2)
+            if _serial_thread.is_alive():
+                return jsonify({"error": "Serial reader is still stopping; retry shortly"}), 503
     return jsonify({"status": "disconnected"})
 
 
 @app.route("/set_punch", methods=["POST"])
 def set_punch():
     global _expected_punch
-    body = request.get_json(force=True)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON object"}), 400
     punch = str(body.get("punch", "JAB")).upper()
     if punch not in MOVE_CLASSES:
         return jsonify({"error": f"Unknown punch: {punch}"}), 400
@@ -566,41 +535,24 @@ def upload_bin():
                      f"({y_gyro.shape[0]} < {WINDOW_LEN} needed)"
         }), 422
 
-    # resample accel onto gyro time grid
-    from prepare_dataset import resample_to_grid, detect_peaks, extract_window
-    acc_on_gyro = resample_to_grid(t_acc, y_acc, t_gyro)   # (N, 3)
-
-    # Build the (N, 6)  [ax ay az gx gy gz] signal that _preprocess_window expects.
-    signal_raw = np.concatenate([acc_on_gyro, y_gyro], axis=1)  # (N, 6)
-
-    # detect all punch peaks
-    signal_gyro_first = np.concatenate([y_gyro, acc_on_gyro], axis=1)  # (N,6) gyro cols 0:3
-    peaks = detect_peaks(signal_gyro_first)
-
-    if not peaks:
-        return jsonify({
-            "error": "No punch peaks detected in the file.",
-            "meta": meta,
-        }), 422
-
-    #  run inference for each peak
-    with _lock:
-        global _expected_punch
-        _expected_punch = expected
+    try:
+        processed_signal = preprocess_arrays(arrays)
+        acc_on_gyro = resample_to_grid(t_acc, y_acc, t_gyro)
+    except ValueError as exc:
+        return jsonify({"error": f"Invalid sensor data: {exc}"}), 422
+    signal_raw = np.concatenate([acc_on_gyro, y_gyro], axis=1)
+    peaks = detect_peaks(processed_signal)
 
     results = []
     for peak_idx, peak in enumerate(peaks):
-        window_gyro_first = extract_window(signal_gyro_first, peak)
-        if window_gyro_first is None:
+        window = extract_window(processed_signal, peak)
+        if window is None:
             continue
-
-        # Re-arrange back to [ax ay az gx gy gz] for _preprocess_window
-        window_raw = np.concatenate(
-            [window_gyro_first[:, 3:6], window_gyro_first[:, 0:3]], axis=1
-        )
-
+        window_raw = extract_window(signal_raw, peak)
         try:
-            res = _run_inference(window_raw)
+            # Match dataset construction: float32 window, then training-set scaling.
+            scaled = window.astype(np.float32) / scaler_std
+            res = _run_inference(window_raw, expected=expected, processed=scaled)
             peak_time = float(t_gyro[peak]) if peak < len(t_gyro) else None
             res["peak_index"] = peak_idx
             res["peak_time_s"] = round(peak_time, 3) if peak_time is not None else None
@@ -610,6 +562,9 @@ def upload_bin():
                 "peak_index": peak_idx,
                 "error": str(exc),
             })
+
+    if not results:
+        return jsonify({"error": "No complete punch windows found", "decode_meta": meta}), 422
 
     return jsonify({
         "filename": f.filename,
@@ -634,7 +589,9 @@ def predict_single():
     if model is None:
         return jsonify({"error": "Model not loaded yet — try again in a moment"}), 503
 
-    body = request.get_json(force=True)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON object"}), 400
     required = {"gx", "gy", "gz", "ax", "ay", "az", "expected"}
     missing = required - body.keys()
     if missing:
@@ -654,11 +611,9 @@ def predict_single():
     window = np.zeros((WINDOW_LEN, 6), dtype=np.float64)
     window[WINDOW_LEN // 2] = [ax, ay, az, gx, gy, gz]
 
-    with _lock:
-        global _expected_punch
-        _expected_punch = expected
-
-    result = _run_inference(window)
+    if not np.isfinite(window).all():
+        return jsonify({"error": "Sensor values must be finite"}), 400
+    result = _run_inference(window, expected=expected)
     return jsonify(result)
 
 
@@ -677,7 +632,7 @@ def on_ws_connect():
 
 
 @socketio.on("disconnect")
-def on_ws_disconnect():
+def on_ws_disconnect(reason=None):
     from flask import request as _req
     with _connected_sids_lock:
         _connected_sids.discard(_req.sid)
@@ -688,6 +643,8 @@ def on_ws_disconnect():
 @socketio.on("set_punch")
 def on_ws_set_punch(data):
     global _expected_punch
+    if not isinstance(data, dict):
+        return
     punch = str(data.get("punch", "JAB")).upper()
     if punch in MOVE_CLASSES:
         with _lock:
@@ -700,7 +657,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="sensAI PySerial inference server")
     parser.add_argument("--model",   default="DilatedCNN", choices=list(MOVE_MODELS))
     parser.add_argument("--weights", type=Path,
-                        default=_TRAINING_DIR / "runs/move_classifier/weights/DilatedCNN_best.pt")
+                        default=None)
     parser.add_argument("--dataset", type=Path, default=_TRAINING_DIR / "dataset.npz")
     parser.add_argument("--port",    default=None,
                         help="Serial port (e.g. COM3, /dev/ttyUSB0, /dev/cu.usbmodem*). "
@@ -717,6 +674,11 @@ def main() -> None:
             print(f"  {p.device:20s}  {p.description}")
         return
 
+    if args.weights is None:
+        args.weights = _TRAINING_DIR / f"runs/move_classifier/weights/{args.model}_best.pt"
+    if args.baud <= 0 or not 1 <= args.http_port <= 65535:
+        parser.error("--baud must be positive and --http-port must be in 1..65535")
+
     if not args.weights.exists():
         raise FileNotFoundError(f"Weights not found: {args.weights}")
     if not args.dataset.exists():
@@ -726,11 +688,7 @@ def main() -> None:
 
     # Auto-connect to the serial port if given on the command line.
     if args.port:
-        _serial_running.set()
-        t = threading.Thread(
-            target=_serial_reader, args=(args.port, args.baud), daemon=True
-        )
-        t.start()
+        _start_serial(args.port, args.baud)
 
     log.info("sensAI server running on http://%s:%d", args.host, args.http_port)
     log.info("WebSocket: ws://%s:%d/socket.io/", args.host, args.http_port)

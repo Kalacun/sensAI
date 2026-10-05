@@ -1,5 +1,10 @@
 # sensAI — Poročilo o kakovosti modela za prepoznavanje udarcev
 
+> Rezultati opisujejo priloženi nabor in shranjene uteži. Ocene za MCU, telefon,
+> nove uporabnike in prihodnje izboljšave so predlogi oziroma hipoteze, ne meritve.
+> Model ocenjuje vrsto udarca; tehnike izvedbe še ne ocenjuje. Fizična kalibracija
+> senzorjev zahteva preverjanje firmware-a, ki ni priložen.
+
 ## 1. Kontekst in cilj
 
 sensAI je sistem za analizo tehnik v boksu. Na zapestju nosi IMU (STM32 z LSM6DSL/gyro + accel), ki s frekvenco 100 Hz zajema gibanje. Cilj modela je iz **1,0-sekundnega okna IMU-signalov** (100 vzorcev × 6 kanalov) razpoznati tip udarca:
@@ -28,7 +33,7 @@ Sistem je v celoti zasnovan za realno delovanje: detekcija udarca, izrez okna in
 | Trening | 967 | 125 |
 | Validacija | 251 | 31 |
 
-Razdelitev je **po posnetkih** (by-file), stratificirana na `(vrsta × pravilnost)`. To zagotavlja, da validacijski podatki prihajajo iz **popolnoma novih sej**, ne le novih udarcev iste seje.
+Razdelitev je **po posnetkih** (by-file), stratificirana na `(vrsta × pravilnost)`. To prepreči prekrivanje datotek med naboroma; ločenosti oseb in snemalnih sej ne zagotavlja.
 
 ### 2.2 Porazdelitev razredov
 
@@ -173,7 +178,7 @@ UPPERCUT      0     0     7     64
 | **DilatedCNN** | **0,931** | **0,181** |
 | CRNN | 0,940 | 0,158 |
 
-DilatedCNN in CRNN sta izredno zanesljiva — ko se zmotita, sta to zanesljivo napačni napovedi (visoka zaupnost + napačen razred). To je sicer znak manjše kalibriranosti, a pri boksarskem koaching-vmesniku je bolje imeti jasne napovedi kot negotove.
+DilatedCNN in CRNN sta izredno zanesljiva — ko se zmotita, sta to zanesljivo napačni napovedi (visoka zaupnost + napačen razred). Visoka zaupnost sama po sebi ne pomeni pravilne napovedi; kalibracijo je treba posebej ovrednotiti.
 
 ### 5.5 Latenca sklepanja (CPU, MacBook, single-sample)
 
@@ -184,7 +189,7 @@ DilatedCNN in CRNN sta izredno zanesljiva — ko se zmotita, sta to zanesljivo n
 | DilatedCNN | 0,514 ms | 0,510 ms | 0,548 ms |
 | CRNN | 0,612 ms | 0,599 ms | 0,675 ms |
 
-Vsi modeli so **dramatično hitrejši od 1 s okna**, ki ga morajo obdelati. Latenca ni ozko grlo niti na telefonu niti na računalniku.
+Vsi modeli so **dramatično hitrejši od 1 s okna**, ki ga morajo obdelati. Meritve veljajo za navedeno testno okolje; latenca na telefonu in MCU ni izmerjena.
 
 ### 5.6 Trajanje treninga
 
@@ -231,20 +236,20 @@ Dominantna napaka. Oba sta direktna udarca, razlika je v tem, katera roka udari.
 - Če je senzor na **vodilni roki** → JAB ima velik signal, CROSS malo.
 - Če je senzor na **zadnji roki** → CROSS ima velik signal, JAB malo.
 
-Z mešanjem obeh montaž v podatkih razreda geometrijsko izgledajo podobno. To je **napaka protokola zajema podatkov, ne modela**. Rešitev: nositi IMU na obeh zapestjih ali označiti, katera roka nosi senzor.
+Z mešanjem obeh montaž v podatkih razreda geometrijsko izgledajo podobno. To je možna razlaga; položaj senzorja ni potrjen z metapodatki posnetkov. Rešitev: nositi IMU na obeh zapestjih ali označiti, katera roka nosi senzor.
 
-DilatedCNN to zmanjša na 6 napak (JAB → CROSS) in nič v obratno smer, kar pomeni, da se nauči asimetrije, ki jo geometrija vseeno vsebuje.
+DilatedCNN to zmanjša na 6 napak (CROSS → JAB) in nič v obratno smer, kar pomeni, da se nauči asimetrije, ki jo geometrija vseeno vsebuje.
 
 ### 7.2 HOOK ↔ UPPERCUT
 
-Oba vključujeta rotacijo podlakti okoli nekanoničnih osi. Razlikovalni element je gravitacijska relativna smer zamaha (horizontalna pri hooку, vertikalna pri uppercut-u) — kar poravnava okvirja ohranja. Zmeda se bo zmanjšala z več podatki.
+Oba vključujeta rotacijo podlakti okoli nekanoničnih osi. Razlikovalni element je gravitacijska relativna smer zamaha (horizontalna pri hooку, vertikalna pri uppercut-u) — kar poravnava okvirja ohranja. Vpliv dodatnih podatkov je treba izmeriti.
 
 ### 7.3 Preprileganje (overfitting)
 
 Trenažna natančnost = 99,8 % (DilatedCNN), validacijska = 90,0 %. Razlika **~10 pp** je posledica:
 1. Majhnega podatkovnega nabora (~967 treningskih oken)
 2. Podatki prihajajo iz omejene množice posnetkov (eni ali redki uporabniki)
-3. Model z 105 k parametri na 967 primerih = 1 primer na 9 parametrov (idealno bi bilo ≥ 50)
+3. Model z 105 k parametri na 967 primerih = 1 primer na 9 parametrov (razmerje samo ne določa potrebne velikosti nabora)
 
 ---
 
@@ -259,7 +264,7 @@ Z uravnoteženim datasetom (4 razredi ≈ 25 % vsak):
 | MLP (naš baseline) | **86,5 %** |
 | DilatedCNN (najboljši) | **90,0 %** |
 
-Model je **3,5× boljši od naključja**. MLP kot baseline dokazuje, da predprocesiranje naredi značilke pretežno linearno ločljive — CNN-ji dodajajo invarianc in strukturo, ki prinese nadaljnjih ~4 pp.
+Model je **3,5× boljši od naključja**. MLP kot nelinearni baseline kaže, da je iz predobdelanih značilk mogoče napovedovati razrede — CNN-ji dodajajo invarianc in strukturo, ki prinese nadaljnjih ~4 pp.
 
 ---
 
@@ -269,8 +274,8 @@ Model je **3,5× boljši od naključja**. MLP kot baseline dokazuje, da predproc
 → **DilatedCNN**: 410 kB (float32), 0,5 ms latenca. Trivialna velikost, latenca zanemarljiva.
 
 ### 9.2 Namestitev na MCU (STM32)
-→ **TinyCNN**: 36,5 kB (int8 po kvantizaciji), 0,2 ms latenca na x86 CPU (na Cortex-M4 pri 170 MHz ≈ 2–10 ms — znotraj meje za real-time feedback).  
-STM32H573 ima 512 kB RAM in 2 MB Flash — TinyCNN se zlahka ujame.
+→ **TinyCNN**: 36,5 kB (int8 po kvantizaciji), 0,2 ms latenca na x86 CPU (latenca na Cortex-M4 ni izmerjena).
+Dejanska poraba RAM/Flash vključuje tudi aktivacije in izvajalno okolje; ustreznost za izbrani STM32 zahteva izvoz in meritev.
 
 ---
 
@@ -282,18 +287,18 @@ STM32H573 ima 512 kB RAM in 2 MB Flash — TinyCNN se zlahka ujame.
 |-----------|-------|
 | DilatedCNN doseže 90 % val. acc, macro F1 = 0,90 | Model dela zanesljivo za 4 razrede |
 | TinyCNN (88,4 %) je le 1,6 pp slabši, a 3× manjši | Optimalen za MCU |
-| Razlika train/val = ~10 pp | Preprileganje — zbiranje več podatkov bo neposredno izboljšalo model |
+| Razlika train/val = ~10 pp | Preprileganje — učinek dodatnih podatkov je treba ovrednotiti |
 | JAB ↔ CROSS: glavna napaka | Arhitekturna, ne modelna omejitev (potrebna 2 IMU ali protokol montaže) |
-| Latenca < 1 ms na CPU | Ni ozko grlo pri nobenem ciljnem sistemu |
-| Val acc je zgornja meja | Podatki prihajajo od enega ali redkih uporabnikov — resnični cross-subject test bo nižji |
+| Latenca < 1 ms na CPU | Izmerjeno le v navedenem CPU okolju |
+| Val acc je zgornja meja | Podatki prihajajo od enega ali redkih uporabnikov — cross-subject uspešnost še ni izmerjena |
 
 ### Priporočila po prioriteti
 
-1. **Zberi podatke od novih uporabnikov.** Dokler val. niz ne vsebuje ločenih oseb, je 90 % optimistična ocena. Pričakuj padec 5–15 pp ob cross-subject testiranju.
+1. **Zberi podatke od novih uporabnikov.** Dokler val. niz ne vsebuje ločenih oseb, je 90 % optimistična ocena. Spremembo točnosti je treba izmeriti z ločenimi osebami.
 2. **Označi senzorsko roko v metapodatkih** ali dodaj drugi senzor — to bo JAB/CROSS zmedo rešilo arhitekturno.
 3. **Implementiraj zgodnje ustavljanje** (early stopping pri patience=15 epoh) — zdaj je 80 epoh preveč in le checkpoint nas reši.
-4. **Label smoothing** (`CrossEntropyLoss(label_smoothing=0.1)`) bo zmanjšal preveliko zaupanje modela in pomagal generalizaciji (~0,5–1 pp val acc).
-5. Za produkcijo na MCU: **kvantizacija TinyCNN na int8** z PyTorch's `torch.quantization` — model bo 4× manjši brez bistvenega padca točnosti.
+4. **Label smoothing** (`CrossEntropyLoss(label_smoothing=0.1)`) bo zmanjšal preveliko zaupanje modela in pomagal generalizaciji (učinek še ni izmerjen).
+5. Za produkcijo na MCU: **kvantizacija TinyCNN na int8** z PyTorch's `torch.quantization` — uteži bi lahko zasedle približno četrtino pomnilnika; velikost celotnega modela in spremembo točnosti je treba izmeriti.
 6. **Prihodnji korak: glava za pravilnost.** Ponavlja enako verigo predprocesiranja, a brez amplitudne augmentacije (potrebna je informacija o intenziteti udarca). Neuravnoteženost razredov 2,7:1 zahteva `class_weight` parameter v izgubi.
 
 ---

@@ -16,3 +16,11 @@ documentation-instructions.html
 documentation-instructions.html_files/
 documentation-instructions2.html
 documentation-instructions2.html_files/
+
+.venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+dist/
+recorder/captured_data/

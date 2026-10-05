@@ -15,7 +15,7 @@ Terminal B (server — use the port printed above):
     cd webapp && python server.py --port /dev/ttys005   # port from Terminal A
 
 Browser:
-    http://127.0.0.1:5000  → pick mode → Connect STM32 → select the port → Connect
+    http://127.0.0.1:5000  → pick mode (server is already connected via --port)
 
 Controls (type in Terminal A, then press Enter):
     Enter       random punch from any move
@@ -191,7 +191,7 @@ class Streamer:
             except OSError:
                 break   # server closed the port
 
-            ts       += 1
+            ts = (ts + int(DT * 1000)) % (2 ** 32)
             acc_tick += 1
             t        += DT
 
