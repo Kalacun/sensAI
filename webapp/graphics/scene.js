@@ -3,8 +3,14 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const BOXER_URL = '/assets/models/boxer.glb';
+const GYM_URL = '/assets/models/gym.glb';
 const FIELD_OF_VIEW = 36;
 const MAX_PIXEL_RATIO = 1.75;
+const CLICK_TOLERANCE = 6;
+const PULSE_DURATION_S = 0.25;
+// Without BoxerAnchor, the boxer's feet sit at this position in meters and face this yaw from +Z.
+const BOXER_POSITION = new THREE.Vector3(0.77, 0, 0.32);
+const BOXER_HEADING = -1.78;
 
 function addFallbackGym(scene) {
   const floor = new THREE.Mesh(
@@ -55,6 +61,7 @@ function addFallbackGym(scene) {
   const hanger = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.25, 12), steel);
   hanger.position.set(bag.position.x, 2.28, bag.position.z);
   scene.add(stand, foot, arm, hanger);
+  return { bag, target };
 }
 
 function disposeObjects(root) {
@@ -86,12 +93,182 @@ function disposeObjects(root) {
   root.clear();
 }
 
+async function loadModel(url, signal) {
+  try {
+    // Own the transfer so detaching the mount can abort either GLB request.
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const buffer = await response.arrayBuffer();
+    const { scene } = await new GLTFLoader().parseAsync(buffer, '/assets/models/');
+    if (signal.aborted) {
+      disposeObjects(scene);
+      throw signal.reason;
+    }
+    return scene;
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    throw new Error(`Could not load ${url.split('/').pop()} (${error.message}).`, { cause: error });
+  }
+}
+
+function visibleMeshes(root) {
+  const meshes = [];
+  root?.traverseVisible(object => {
+    if (object.isMesh && object.geometry.getAttribute('position')?.count) meshes.push(object);
+  });
+  return meshes;
+}
+
+async function loadGym(signal) {
+  let room;
+  try {
+    room = await loadModel(GYM_URL, signal);
+    const bag = room.getObjectByName('Bag');
+    const target = room.getObjectByName('Target');
+    if (!visibleMeshes(bag).length || !visibleMeshes(target).length || room.getObjectByName('Boxer_Body')) {
+      disposeObjects(room);
+      return null;
+    }
+    return { room, bag, target, anchor: room.getObjectByName('BoxerAnchor') };
+  } catch (error) {
+    if (room) disposeObjects(room);
+    if (signal.aborted) throw error;
+    return null;
+  }
+}
+
+function placeBoxer(boxer, anchor) {
+  boxer.updateMatrixWorld(true);
+  const bounds = new THREE.Box3().setFromObject(boxer, true);
+  if (bounds.isEmpty()) throw new Error('boxer.glb contains no visible geometry.');
+  boxer.position.y -= bounds.min.y;
+  boxer.traverse(object => {
+    if (object.isMesh) object.castShadow = true;
+  });
+
+  const placement = new THREE.Group();
+  placement.position.copy(BOXER_POSITION);
+  placement.rotation.y = BOXER_HEADING;
+  if (anchor) {
+    anchor.getWorldPosition(placement.position);
+    // Use the anchor's heading while keeping the boxer upright and at its authored scale.
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(anchor.getWorldQuaternion(new THREE.Quaternion()));
+    if (Math.hypot(forward.x, forward.z) > 1e-6) placement.rotation.y = Math.atan2(forward.x, forward.z);
+  }
+  placement.add(boxer);
+  return placement;
+}
+
+function addTargetSelection(targetMeshes, sceneMeshes) {
+  const targets = new Set(targetMeshes);
+  const otherMaterials = new Set(sceneMeshes.filter(mesh => !targets.has(mesh)).flatMap(mesh => mesh.material));
+  const isolate = material => otherMaterials.has(material) ? material.clone() : material;
+  const highlight = new THREE.MeshBasicMaterial({
+    color: 0x54f0d7, transparent: true, opacity: 0.66, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    side: THREE.DoubleSide,
+  });
+
+  return targetMeshes.map(mesh => {
+    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(isolate) : isolate(mesh.material);
+    // The persistent selection layer is independent of the target's authored material.
+    const overlay = new THREE.Mesh(mesh.geometry, highlight);
+    overlay.visible = false;
+    mesh.add(overlay);
+    return overlay;
+  });
+}
+
+function addTargetPulse(targetMeshes) {
+  const material = new THREE.MeshBasicMaterial({
+    color: 0xff4c83, transparent: true, opacity: 0, depthWrite: false, toneMapped: false,
+    polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+    side: THREE.DoubleSide,
+  });
+  const layers = targetMeshes.map(mesh => {
+    const layer = new THREE.Mesh(mesh.geometry, material);
+    layer.visible = false;
+    layer.renderOrder = 1; // Draw above the persistent selection without changing it.
+    mesh.add(layer);
+    return layer;
+  });
+  let startedAt = null;
+
+  return frame => {
+    if (frame.reset) startedAt = null;
+    for (const event of frame.events) {
+      if (event.punch_detected && Number.isFinite(event.time_s)) startedAt = event.time_s;
+    }
+
+    const age = startedAt === null ? Infinity : frame.time_s - startedAt;
+    const active = age >= 0 && age < PULSE_DURATION_S;
+    material.opacity = active ? 0.95 * (1 - age / PULSE_DURATION_S) : 0;
+    for (const layer of layers) layer.visible = active;
+  };
+}
+
+function enablePicking(canvas, camera, meshes, selectable, selection) {
+  const raycaster = new THREE.Raycaster();
+  const pointer = new THREE.Vector2();
+  const listeners = new AbortController();
+  let press;
+  let selected = false;
+
+  const distanceFromPress = event => Math.hypot(event.clientX - press.x, event.clientY - press.y);
+
+  function down(event) {
+    if (!event.isPrimary || event.button !== 0) {
+      press = null;
+      return;
+    }
+    press = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false };
+  }
+
+  function move(event) {
+    if (press?.id === event.pointerId && distanceFromPress(event) > CLICK_TOLERANCE) press.dragged = true;
+  }
+
+  function cancel(event) {
+    if (press?.id === event.pointerId) press = null;
+  }
+
+  function up(event) {
+    if (press?.id !== event.pointerId) return;
+    const clicked = !press.dragged && distanceFromPress(event) <= CLICK_TOLERANCE;
+    press = null;
+    if (!clicked) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return;
+    pointer.set((x / rect.width) * 2 - 1, 1 - (y / rect.height) * 2);
+    camera.updateMatrixWorld();
+    raycaster.setFromCamera(pointer, camera);
+    // Use the nearest visible mesh so a wall or the boxer can occlude the bag.
+    const [hit] = raycaster.intersectObjects(meshes, false);
+    if (hit && selectable.has(hit.object)) {
+      selected = !selected;
+      for (const overlay of selection) overlay.visible = selected;
+    }
+  }
+
+  const options = { signal: listeners.signal };
+  canvas.addEventListener('pointerdown', down, options);
+  canvas.addEventListener('pointermove', move, options);
+  canvas.addEventListener('pointerup', up, options);
+  canvas.addEventListener('pointercancel', cancel, options);
+  canvas.addEventListener('lostpointercapture', cancel, options);
+  return () => listeners.abort();
+}
+
 export async function createScene(container) {
   const scene = new THREE.Scene();
   const load = new AbortController();
   let renderer;
   let controls;
   let resizeObserver;
+  let stopPicking;
   let disposed = false;
 
   // The caller can remove the container while createScene is still awaiting the GLB.
@@ -114,6 +291,7 @@ export async function createScene(container) {
     resizeObserver?.disconnect();
     window.removeEventListener('pagehide', dispose);
     container.removeEventListener('sensai:reset-view', resetView);
+    stopPicking?.();
     controls?.dispose();
     disposeObjects(scene);
     if (renderer) {
@@ -127,38 +305,40 @@ export async function createScene(container) {
   mountObserver.observe(container.ownerDocument, { childList: true, subtree: true });
   window.addEventListener('pagehide', dispose);
 
-  try {
-    // Fetch separately so unmount can abort the GLB transfer. The GLB embeds its textures.
-    let boxer;
-    try {
-      const response = await fetch(BOXER_URL, { signal: load.signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const glb = await response.arrayBuffer();
-      const { scene: model } = await new GLTFLoader().parseAsync(glb, '/assets/models/');
-      boxer = model;
-    } catch (error) {
-      if (load.signal.aborted) throw load.signal.reason;
-      throw new Error(`Could not load boxer.glb (${error.message}).`, { cause: error });
-    }
-
-    // GLTFLoader can finish decoding images after the transfer has completed and the mount is gone.
+  function addLoaded(model) {
     if (disposed || !container.isConnected) {
-      disposeObjects(boxer);
+      disposeObjects(model);
       throw new DOMException('Scene mount was removed.', 'AbortError');
     }
+    scene.add(model);
+  }
+
+  try {
+    const boxer = await loadModel(BOXER_URL, load.signal);
+    addLoaded(boxer);
+    const gym = await loadGym(load.signal);
+    if (gym) addLoaded(gym.room);
+    if (disposed || !container.isConnected) throw new DOMException('Scene mount was removed.', 'AbortError');
     mountObserver.disconnect();
 
-    scene.add(boxer);
-    boxer.rotation.y = -1.78;
-    boxer.position.set(0.77, 0, 0.32);
-    boxer.updateMatrixWorld(true);
-    const bounds = new THREE.Box3().setFromObject(boxer, true);
-    if (bounds.isEmpty()) throw new Error('boxer.glb contains no visible geometry.');
-    boxer.position.y -= bounds.min.y;
-    boxer.traverse(object => {
-      if (object.isMesh) object.castShadow = true;
-    });
-    addFallbackGym(scene);
+    const { bag, target } = gym ?? addFallbackGym(scene);
+    const placement = placeBoxer(boxer, gym?.anchor);
+    scene.add(placement);
+    scene.updateMatrixWorld(true);
+    const subjects = new THREE.Box3().setFromObject(boxer, true).expandByObject(bag).expandByObject(target);
+    const focus = gym ? subjects.getCenter(new THREE.Vector3()) : new THREE.Vector3(-0.08, 1.04, 0);
+    const size = subjects.getSize(new THREE.Vector3());
+    const viewScale = Math.max(1, Math.max(size.x, size.y, size.z) / 3);
+
+    const meshes = visibleMeshes(scene);
+    const targetMeshes = visibleMeshes(target);
+    const selectable = new Set([...visibleMeshes(bag), ...targetMeshes]);
+    const selection = addTargetSelection(targetMeshes, meshes);
+    const updatePulse = addTargetPulse(targetMeshes);
+    if (gym) {
+      for (const mesh of visibleMeshes(gym.room)) mesh.receiveShadow = true;
+      for (const mesh of visibleMeshes(bag)) mesh.castShadow = true;
+    }
 
     scene.background = new THREE.Color(0x1b232e);
     scene.add(new THREE.HemisphereLight(0xe9f1ff, 0x9ca5b5, 1.65));
@@ -168,10 +348,15 @@ export async function createScene(container) {
     key.shadow.mapSize.set(1024, 1024);
     key.shadow.camera = new THREE.OrthographicCamera(-3, 3, 3, -3, 0.5, 12);
     key.shadow.normalBias = 0.018;
+    if (gym) {
+      key.position.add(focus);
+      key.target.position.copy(focus);
+      scene.add(key.target);
+    }
     scene.add(key);
 
-    const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW, 1, 0.05, 32);
-    camera.position.set(3.55, 2.65, 4.75);
+    const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW, 1, 0.05, 32 * viewScale);
+    camera.position.copy(focus).addScaledVector(new THREE.Vector3(3.63, 1.61, 4.75), viewScale);
     renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.shadowMap.enabled = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -179,15 +364,16 @@ export async function createScene(container) {
     renderer.domElement.setAttribute('aria-label', '3D view of the boxer and practice bag');
 
     controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(-0.08, 1.04, 0);
+    controls.target.copy(focus);
     controls.enableDamping = true;
     controls.enablePan = false;
     controls.minDistance = 2.5;
-    controls.maxDistance = 11;
+    controls.maxDistance = 11 * viewScale;
     controls.maxPolarAngle = Math.PI / 2 - 0.03;
     controls.update();
     controls.saveState();
     container.addEventListener('sensai:reset-view', resetView);
+    stopPicking = enablePicking(renderer.domElement, camera, meshes, selectable, selection);
 
     function resize() {
       const { clientWidth: width, clientHeight: height } = container;
@@ -207,13 +393,14 @@ export async function createScene(container) {
     resizeObserver.observe(container);
 
     return {
-      update(_frame) {
+      update(frame) {
         if (disposed) return;
+        updatePulse(frame);
         controls.update();
         renderer.render(scene, camera);
       },
       dispose,
-      gym: 'fallback',
+      gym: gym ? 'real' : 'fallback',
     };
   } catch (error) {
     dispose();

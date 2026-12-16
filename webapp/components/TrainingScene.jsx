@@ -103,7 +103,12 @@ window.TrainingScene = function TrainingScene({ getFrame, onStatus }) {
         aria-busy={status.state === 'loading'}
         hidden={status.state === 'error'}
       />
-      <p className="training-scene__status" data-state={status.state} role="status">{status.message}</p>
+      <p className="training-scene__status" data-state={status.state} role="status">
+        {status.message}
+        {status.state === 'ready' && (
+          <span className="training-scene__hint">Click the bag or target to select or clear it. Drag to orbit. Scroll or pinch to zoom.</span>
+        )}
+      </p>
     </section>
   );
 };
