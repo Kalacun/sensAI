@@ -99,11 +99,12 @@ async function loadModel(url, signal) {
     const response = await fetch(url, { signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const buffer = await response.arrayBuffer();
-    const { scene } = await new GLTFLoader().parseAsync(buffer, '/assets/models/');
+    const { scene, animations } = await new GLTFLoader().parseAsync(buffer, '/assets/models/');
     if (signal.aborted) {
       disposeObjects(scene);
       throw signal.reason;
     }
+    scene.animations = animations;
     return scene;
   } catch (error) {
     if (signal.aborted) throw signal.reason;
@@ -177,6 +178,50 @@ function addTargetSelection(targetMeshes, sceneMeshes) {
     mesh.add(overlay);
     return overlay;
   });
+}
+
+// Sample the newest detection on the replay timeline, even after a delayed frame.
+function createMotion(boxer) {
+  const mixer = new THREE.AnimationMixer(boxer);
+  const clips = new Map(boxer.animations.map(clip => [clip.name, clip]));
+  const guard = clips.get('JAB');
+  let active;
+  let start;
+
+  function select(clip, time) {
+    active?.stop();
+    active = null;
+    start = time;
+    if (!clip) return;
+    active = mixer.clipAction(clip).reset().setLoop(THREE.LoopOnce, 1);
+    active.clampWhenFinished = true;
+    active.paused = true;
+    active.play();
+  }
+
+  // Every authored clip opens and closes in the same guard.
+  select(guard, null);
+  mixer.update(0);
+  return {
+    update(frame) {
+      if (frame.reset) select(guard, null);
+      for (const event of frame.events) {
+        if (!event.punch_detected || !Number.isFinite(event.time_s)) continue;
+        const clip = clips.get(event.punch_detected);
+        select(clip ?? guard, clip ? event.time_s : null);
+      }
+      if (!active) return;
+      const elapsed = start === null ? 0 : frame.time_s - start;
+      if (elapsed >= active.getClip().duration) select(guard, null);
+      if (!active) return;
+      active.time = start === null ? 0 : Math.max(0, elapsed);
+      mixer.update(0);
+    },
+    dispose() {
+      mixer.stopAllAction();
+      mixer.uncacheRoot(boxer);
+    },
+  };
 }
 
 function addTargetPulse(targetMeshes) {
@@ -269,6 +314,7 @@ export async function createScene(container) {
   let controls;
   let resizeObserver;
   let stopPicking;
+  let motion;
   let disposed = false;
 
   // The caller can remove the container while createScene is still awaiting the GLB.
@@ -292,6 +338,7 @@ export async function createScene(container) {
     window.removeEventListener('pagehide', dispose);
     container.removeEventListener('sensai:reset-view', resetView);
     stopPicking?.();
+    motion?.dispose();
     controls?.dispose();
     disposeObjects(scene);
     if (renderer) {
@@ -322,11 +369,19 @@ export async function createScene(container) {
     mountObserver.disconnect();
 
     const { bag, target } = gym ?? addFallbackGym(scene);
+    motion = createMotion(boxer);
     const placement = placeBoxer(boxer, gym?.anchor);
+    if (!gym) {
+      // Align the temporary station at glove reach. Authored gym anchors take priority.
+      target.getWorldPosition(placement.position);
+      placement.position.y = 0;
+      placement.rotation.y = bag.rotation.y + Math.PI;
+      placement.translateZ(-0.86);
+    }
     scene.add(placement);
     scene.updateMatrixWorld(true);
     const subjects = new THREE.Box3().setFromObject(boxer, true).expandByObject(bag).expandByObject(target);
-    const focus = gym ? subjects.getCenter(new THREE.Vector3()) : new THREE.Vector3(-0.08, 1.04, 0);
+    const focus = gym ? subjects.getCenter(new THREE.Vector3()) : new THREE.Vector3(-0.45, 0.96, 0);
     const size = subjects.getSize(new THREE.Vector3());
     const viewScale = Math.max(1, Math.max(size.x, size.y, size.z) / 3);
 
@@ -356,7 +411,8 @@ export async function createScene(container) {
     scene.add(key);
 
     const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW, 1, 0.05, 32 * viewScale);
-    camera.position.copy(focus).addScaledVector(new THREE.Vector3(3.63, 1.61, 4.75), viewScale);
+    const viewOffset = gym ? new THREE.Vector3(3.63, 1.61, 4.75) : new THREE.Vector3(-1.35, 1.05, 3.8);
+    camera.position.copy(focus).addScaledVector(viewOffset, viewScale);
     renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.shadowMap.enabled = true;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -395,6 +451,7 @@ export async function createScene(container) {
     return {
       update(frame) {
         if (disposed) return;
+        motion.update(frame);
         updatePulse(frame);
         controls.update();
         renderer.render(scene, camera);

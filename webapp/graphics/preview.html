@@ -89,14 +89,18 @@
     <fieldset id="test-controls" disabled>
       <legend>Synthetic test source · ¼× clock</legend>
       <div class="test-actions">
-        <button id="test-hit" type="button">Send test JAB</button>
+        <label for="detected-punch">Detected punch</label>
+        <select id="detected-punch">
+          <option>JAB</option><option>CROSS</option><option>HOOK</option><option>UPPERCUT</option>
+        </select>
+        <button id="test-hit" type="button">Send test punch</button>
         <button id="test-pause" type="button">Pause</button>
         <button id="test-resume" type="button" disabled>Resume</button>
         <button id="test-reset" type="button">Reset test</button>
         <label for="expected-punch">Expected punch</label>
         <select id="expected-punch">
           <option value="JAB">JAB</option>
-          <option value="HOOK">HOOK</option>
+          <option>HOOK</option><option>CROSS</option><option>UPPERCUT</option>
         </select>
       </div>
       <p id="test-readout" role="status" hidden></p>
@@ -114,7 +118,8 @@
     const resumeButton = document.getElementById('test-resume');
     const readout = document.getElementById('test-readout');
     const expectedPunch = document.getElementById('expected-punch');
-    const queuedTargets = [];
+    const detectedPunch = document.getElementById('detected-punch');
+    const queuedDetections = [];
     const testClockRate = 0.25;
     let scene;
     let frameId;
@@ -139,7 +144,7 @@
       resumeButton.disabled = running;
       const clock = running ? 'Running' : `Paused at ${testTime.toFixed(2)} s`;
       const detection = lastEvent
-        ? `Test JAB #${testCount} at ${lastEvent.time_s.toFixed(2)} s (expected ${lastEvent.expected_punch})`
+        ? `Test ${lastEvent.punch_detected} #${testCount} at ${lastEvent.time_s.toFixed(2)} s (expected ${lastEvent.expected_punch})`
         : 'No test detections yet';
       readout.textContent = `${clock} · ${detection}`;
     }
@@ -151,7 +156,7 @@
     }
 
     function resetTest() {
-      queuedTargets.length = 0;
+      queuedDetections.length = 0;
       testTime = 0;
       testCount = 0;
       lastEvent = null;
@@ -162,10 +167,10 @@
     function testFrame(nowMs) {
       if (running && lastNowMs !== null) testTime += (nowMs - lastNowMs) * testClockRate / 1000;
       lastNowMs = running ? nowMs : null;
-      const events = queuedTargets.splice(0).map(expected => ({
+      const events = queuedDetections.splice(0).map(({ expected, detected }) => ({
         id: `preview-test:${++testCount}`, source: 'recording', time_s: testTime,
-        punch_detected: 'JAB', expected_punch: expected, confidence: 100,
-        verdict: expected === 'JAB' ? 'CORRECT' : 'WRONG',
+        punch_detected: detected, expected_punch: expected, confidence: 100,
+        verdict: expected === detected ? 'CORRECT' : 'WRONG',
       }));
       if (events.length) {
         lastEvent = events[events.length - 1];
@@ -214,7 +219,9 @@
     }
 
     resetButton.addEventListener('click', () => viewport.dispatchEvent(new Event('sensai:reset-view')));
-    document.getElementById('test-hit').addEventListener('click', () => queuedTargets.push(expectedPunch.value));
+    document.getElementById('test-hit').addEventListener('click', () => {
+      queuedDetections.push({ expected: expectedPunch.value, detected: detectedPunch.value });
+    });
     pauseButton.addEventListener('click', () => setRunning(false));
     resumeButton.addEventListener('click', () => setRunning(true));
     document.getElementById('test-reset').addEventListener('click', resetTest);
