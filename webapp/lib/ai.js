@@ -8,10 +8,12 @@
  *   window.SenseAI.connectSerial(port, baud)   → Promise
  *   window.SenseAI.disconnectSerial()           → Promise
  *   window.SenseAI.listPorts()                  → Promise<port[]>
+ *   window.SenseAI.uploadBin(form)              → Promise<Response>
  *   window.SenseAI.analyze(sensorData, punchType) → Promise  (REST fallback)
  */
 window.SenseAI = (() => {
-  const BASE = 'http://127.0.0.1:5000';
+  // Follow Flask's --http-port. Keep the original fallback for a local file.
+  const BASE = window.location.protocol === 'file:' ? 'http://127.0.0.1:5000' : window.location.origin;
 
   let _socket = null;
   let _onResult     = null;
@@ -101,6 +103,10 @@ window.SenseAI = (() => {
     return res.json();
   }
 
+  function uploadBin(form) {
+    return fetch(`${BASE}/upload_bin`, { method: 'POST', body: form });
+  }
+
   /*  REST fallback (single-frame, kept for compatibility)  */
 
   async function analyze(sensorData, punchType) {
@@ -121,6 +127,6 @@ window.SenseAI = (() => {
   }
 
   return { connect, disconnect, setExpectedPunch,
-           connectSerial, disconnectSerial, listPorts,
+           connectSerial, disconnectSerial, listPorts, uploadBin,
            analyze };
 })();
