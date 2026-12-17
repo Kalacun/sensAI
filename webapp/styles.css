@@ -347,6 +347,29 @@ body {
 
 .card-body { padding: 16px; }
 
+.training-scene .training-scene__viewport {
+  height: clamp(16rem, 42vh, 27rem);
+  overflow: hidden;
+  background: #1b232e;
+}
+
+.training-scene .training-scene__mount {
+  width: 100%;
+  height: 100%;
+}
+
+.training-scene .training-scene__viewport canvas { cursor: grab; }
+.training-scene .training-scene__viewport canvas:active { cursor: grabbing; }
+
+.training-scene .training-scene__status {
+  padding: 10px 16px;
+  color: var(--text2);
+  font-size: 0.8rem;
+}
+
+.training-scene .training-scene__hint { display: block; margin-top: 4px; }
+.training-scene .training-scene__status[data-state="error"] { color: var(--red); }
+
 .serial-select {
   width: 100%;
   background: var(--surface);
