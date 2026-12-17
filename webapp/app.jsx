@@ -75,6 +75,12 @@ function App() {
     selectedPunchRef.current = selectedPunch;
     window.SenseAI.setExpectedPunch(selectedPunch);
   }, [selectedPunch]);
+  // Queue for punches
+  const scenePunches = useRef([]);
+  const getSceneFrame = useCallback((nowMs) => ({
+    time_s: nowMs / 1000,
+    events: scenePunches.current.splice(0),
+  }), []);
 
   const log = useCallback((msg, type = 'sys') => {
     const time = new Date().toTimeString().slice(0, 8);
@@ -107,6 +113,11 @@ function App() {
         setAnalyzing(false);
         const isOk = res.verdict === 'CORRECT';
         setResult(res);
+        // Animation
+        scenePunches.current.push({
+          punch_detected: res.punch_detected,
+          time_s: performance.now() / 1000,
+        });
         setWindowData(res.window_data ?? null);  // FIX 1: unpack window from result
         triggerFlash(isOk ? 'green' : 'red');
         if (soundEnabledRef.current) playPunchSound(isOk ? 'correct' : 'wrong');
@@ -266,6 +277,7 @@ function App() {
 
               {/* ── right column ── */}
               <div className="right-col">
+                <TrainingScene getFrame={getSceneFrame} />
                 {/* Pass real windowData instead of null */}
                 <SpectrogramDisplay result={result} analyzing={analyzing} windowData={windowData} />
                 <StatsBar stats={stats} />
