@@ -1,8 +1,8 @@
 window.LogConsole = function LogConsole({ entries, onClear }) {
-  const endRef = React.useRef(null);
+  const listRef = React.useRef(null);
 
   React.useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    listRef.current.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
   }, [entries]);
 
   return (
@@ -11,14 +11,13 @@ window.LogConsole = function LogConsole({ entries, onClear }) {
         <span className="card-title"><span className="dot" />System Log</span>
         <button className="btn-tiny" onClick={onClear}>Clear</button>
       </div>
-      <div className="log-entries">
+      <div className="log-entries" ref={listRef}>
         {entries.map((e, i) => (
           <div className="log-entry" key={i}>
             <span className="log-ts">{e.time}</span>
             <span className={`log-content ${e.type}`}>{e.msg}</span>
           </div>
         ))}
-        <div ref={endRef} />
       </div>
     </div>
   );
