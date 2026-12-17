@@ -116,6 +116,7 @@ window.SerialPanel = function SerialPanel({
               onChange={e => onSelectPort(e.target.value)}
               disabled={connected}
             >
+              {availablePorts.length > 0 && <option value="">— select a serial port —</option>}
               {availablePorts.length === 0
                 ? <option value="">— refresh to list ports —</option>
                 : availablePorts.map(p => (
@@ -176,7 +177,7 @@ window.SerialPanel = function SerialPanel({
 
           <div className="serial-hint">
             ⚠ Requires <strong>server.py</strong> running locally<br />
-            STM32 format:&nbsp; ax,ay,az,gx,gy,gz\n<br />
+            STM32 USB CDC · binary IMU packets with CRC16<br />
             Units:&nbsp; m/s² (accel) &nbsp;·&nbsp; °/s (gyro)
           </div>
         </>)}

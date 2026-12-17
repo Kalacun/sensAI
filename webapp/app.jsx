@@ -143,15 +143,20 @@ function App() {
       (status, detail) => {
         if (status === 'ws_connected') {
           setWsConnected(true);
+          refreshPorts();
           log('WebSocket connected to sensAI server', 'ok');
         } else if (status === 'ws_disconnected') {
           setWsConnected(false);
           log('WebSocket disconnected', 'sys');
         } else if (status === 'connected') {
           setSerialStatus('connected');
+          if (detail) setSelectedPort(detail);
+          setRxCount(0);
           log(`STM32 connected${detail ? ` (${detail})` : ''}`, 'ok');
         } else if (status === 'disconnected') {
           setSerialStatus('disconnected');
+          setSensorData(null);
+          setAnalyzing(false);
           log('Serial port closed', 'sys');
         } else if (status === 'error') {
           setSerialStatus('error');
@@ -184,9 +189,12 @@ function App() {
     try {
       const ports = await window.SenseAI.listPorts();
       setAvailablePorts(ports);
-      if (ports.length > 0 && !selectedPort) {
-        setSelectedPort(ports[0].device);
-      }
+      // A Mac often lists its debug console before the USB board.
+      const boards = ports.filter(p => /IMUstream/i.test(p.description || ''));
+      setSelectedPort(current => {
+        if (boards.length === 1) return boards[0].device;
+        return ports.some(p => p.device === current) ? current : '';
+      });
       log(`Found ${ports.length} serial port(s)`, 'sys');
     } catch (e) {
       log('Could not list ports — is the server running? ' + e.message, 'fail');

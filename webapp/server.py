@@ -72,9 +72,7 @@ PEAK_MIN_DIST = int(0.5 * TARGET_HZ)
 # Peak threshold: gyro_magnitude must exceed mean + N × std of the buffer.
 PEAK_THRESHOLD_SD = 1.5
 
-# Accel gate: peak accel magnitude in the recent window must exceed this
-# (m/s²) before the gyro peak search and model inference even run.
-# ~15 m/s² ≈ 1.5 g, well above resting noise (~9.8 m/s² gravity + small drift).
+# Gate in the original dataset scale, before display-only calibration.
 ACCEL_GATE_MS2 = 20.0
 
 # How many samples to keep in the rolling buffer (3 s @ 100 Hz).
@@ -115,14 +113,15 @@ device = torch.device("cpu")
 # Rolling buffer: deque of (ax, ay, az, gx, gy, gz) float tuples.
 _buffer: deque[tuple] = deque(maxlen=BUFFER_LEN)
 
-# Timestamp of the last emitted punch result (epoch seconds).
-_last_punch_ts: float = 0.0
+# Sample index of the last accepted peak, independent of USB batching.
+_last_peak_sample = -PEAK_MIN_DIST
 
 # Current expected punch type (set by the browser via /set_punch).
 _expected_punch: str = "JAB"
 
 # Serial port handle.
 _serial_port: serial.Serial | None = None
+_display_accel_ratio = 1.0
 _serial_thread: threading.Thread | None = None
 _serial_running = threading.Event()
 
@@ -236,7 +235,7 @@ def _run_inference(window: np.ndarray) -> dict:
 def _maybe_detect_and_infer() -> None:
     """Called after every new sample. Detects a punch peak in the buffer and,
     if one is found and enough time has elapsed, runs inference and broadcasts."""
-    global _last_punch_ts
+    global _last_peak_sample
 
     with _lock:
         buf_snap = list(_buffer)   # snapshot so we don't hold the lock during inference
@@ -258,20 +257,13 @@ def _maybe_detect_and_infer() -> None:
     sd = gyro_mag.std() + 1e-9
     threshold = mu + PEAK_THRESHOLD_SD * sd
 
-    # Simple argmax-based peak search in the most recent WINDOW_LEN samples.
-    # We look at the last half-window so there are enough samples on both sides.
+    # Search the middle half, then wait until the entire centered window exists.
     recent = gyro_mag[-WINDOW_LEN:]
     half   = WINDOW_LEN // 2
     search_region = recent[half // 2 : half + half // 2]   # centred search
 
     if search_region.max() < threshold:
         return   # no punch activity
-
-    # Enforce minimum time between results to avoid flooding.
-    now = time.time()
-    if now - _last_punch_ts < PEAK_MIN_DIST / TARGET_HZ:
-        return
-    _last_punch_ts = now
 
     # Extract the window centred on the peak.
     rel_peak = int(search_region.argmax()) + half // 2   # index in `recent`
@@ -282,7 +274,13 @@ def _maybe_detect_and_infer() -> None:
     if start < 0 or end > len(arr):
         return   # peak too close to buffer edge
 
+    # A sliding window may rediscover the same peak or its quick retraction.
+    # Measure separation between the actual peak samples, not inference calls.
+    peak_sample = _samples_ok - len(arr) + abs_peak
+    if peak_sample - _last_peak_sample < PEAK_MIN_DIST:
+        return
     window = arr[start:end]
+    _last_peak_sample = peak_sample
 
     # Run inference in the same thread (fast on CPU for small models).
     try:
@@ -297,12 +295,18 @@ def _maybe_detect_and_infer() -> None:
 #  serial reader thread
 
 def _serial_reader(port_name: str, baud: int) -> None:
-    global _serial_port
+    global _serial_port, _display_accel_ratio
+    # Keep the original dataset scaling for classifier inputs. This board
+    # transmits left-aligned ±2 g samples (16384 raw counts per g).
+    board = next((p for p in serial.tools.list_ports.comports() if p.device == port_name), None)
+    is_sensai = board and 'sensAI IMUstream' in (board.description or '')
+    _display_accel_ratio = (9.80665 / 16384 / ARRAY_LAYOUT[ACC_ID]["scale"]) if is_sensai else 1.0
     log.info("Opening %s @ %d baud …", port_name, baud)
     try:
         ser = serial.Serial(port_name, baud, timeout=1)
         _serial_port = ser
     except serial.SerialException as exc:
+        _serial_running.clear()
         log.error("FAILED to open port: %s", exc)
         socketio.emit("serial_status", {"status": "error", "message": str(exc)})
         return
@@ -344,6 +348,7 @@ def _serial_reader(port_name: str, baud: int) -> None:
     except Exception:
         pass
     _serial_port = None
+    _serial_running.clear()
     socketio.emit("serial_status", {"status": "disconnected"})
     log.info("Port closed.")
 
@@ -436,7 +441,8 @@ def _handle_binary_packet(raw_packet: bytes) -> bool:
 
     now = time.monotonic()
     if now - _last_sensor_emit_t >= _SENSOR_EMIT_INTERVAL:
-        socketio.emit("sensor_data", {"ax": ax, "ay": ay, "az": az,
+        k = _display_accel_ratio
+        socketio.emit("sensor_data", {"ax": ax*k, "ay": ay*k, "az": az*k,
                                        "gx": gx, "gy": gy, "gz": gz})
         _last_sensor_emit_t = now
 
@@ -460,6 +466,8 @@ def health():
         "model_loaded": model is not None,
         "serial_open":  _serial_port is not None and _serial_port.is_open,
         "buffer_size":  len(_buffer),
+        "samples_received": _samples_ok,
+        "port": _serial_port.port if _serial_port else None,
     })
 
 
@@ -482,11 +490,12 @@ def connect_serial():
     if not port_name:
         return jsonify({"error": "port is required"}), 400
 
-    if _serial_running.is_set():
+    if _serial_running.is_set() or (_serial_thread and _serial_thread.is_alive()):
         return jsonify({"error": "already connected — disconnect first"}), 400
 
     _buffer.clear()
-    global _stream_buf, _last_accel, _samples_ok
+    global _stream_buf, _last_accel, _samples_ok, _last_peak_sample
+    _last_peak_sample = -PEAK_MIN_DIST
     _stream_buf = bytearray()
     _last_accel = [0.0, 0.0, 0.0]
     _samples_ok = 0
@@ -501,11 +510,9 @@ def connect_serial():
 @app.route("/disconnect", methods=["POST"])
 def disconnect_serial():
     _serial_running.clear()
-    if _serial_port and _serial_port.is_open:
-        try:
-            _serial_port.close()
-        except Exception:
-            pass
+    # Let the reader close its own port once the bounded read returns.
+    if _serial_thread and _serial_thread.is_alive():
+        _serial_thread.join(timeout=1.5)
     return jsonify({"status": "disconnected"})
 
 
@@ -672,7 +679,8 @@ def on_ws_connect():
         count = len(_connected_sids)
     log.info("Browser connected  sid=%s  total=%d", _req.sid, count)
     socketio.emit("serial_status", {
-        "status": "connected" if (_serial_port and _serial_port.is_open) else "disconnected"
+        "status": "connected" if (_serial_port and _serial_port.is_open) else "disconnected",
+        "port": _serial_port.port if _serial_port else None,
     }, to=_req.sid)
 
 
@@ -727,10 +735,10 @@ def main() -> None:
     # Auto-connect to the serial port if given on the command line.
     if args.port:
         _serial_running.set()
-        t = threading.Thread(
+        _serial_thread = threading.Thread(
             target=_serial_reader, args=(args.port, args.baud), daemon=True
         )
-        t.start()
+        _serial_thread.start()
 
     log.info("sensAI server running on http://%s:%d", args.host, args.http_port)
     log.info("WebSocket: ws://%s:%d/socket.io/", args.host, args.http_port)
