@@ -160,26 +160,6 @@ function placeBoxer(boxer, anchor) {
   return placement;
 }
 
-function addTargetSelection(targetMeshes, sceneMeshes) {
-  const targets = new Set(targetMeshes);
-  const otherMaterials = new Set(sceneMeshes.filter(mesh => !targets.has(mesh)).flatMap(mesh => mesh.material));
-  const isolate = material => otherMaterials.has(material) ? material.clone() : material;
-  const highlight = new THREE.MeshBasicMaterial({
-    color: 0x54f0d7, transparent: true, opacity: 0.66, depthWrite: false,
-    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
-    side: THREE.DoubleSide,
-  });
-
-  return targetMeshes.map(mesh => {
-    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(isolate) : isolate(mesh.material);
-    // The persistent selection layer is independent of the target's authored material.
-    const overlay = new THREE.Mesh(mesh.geometry, highlight);
-    overlay.visible = false;
-    mesh.add(overlay);
-    return overlay;
-  });
-}
-
 // Sample the newest detection on the replay timeline, even after a delayed frame.
 function createMotion(boxer) {
   const mixer = new THREE.AnimationMixer(boxer);
@@ -233,7 +213,6 @@ function addTargetPulse(targetMeshes) {
   const layers = targetMeshes.map(mesh => {
     const layer = new THREE.Mesh(mesh.geometry, material);
     layer.visible = false;
-    layer.renderOrder = 1; // Draw above the persistent selection without changing it.
     mesh.add(layer);
     return layer;
   });
@@ -252,12 +231,11 @@ function addTargetPulse(targetMeshes) {
   };
 }
 
-function enablePicking(canvas, camera, meshes, selectable, selection) {
+function enablePicking(canvas, camera, meshes, selectable, onPick) {
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   const listeners = new AbortController();
   let press;
-  let selected = false;
 
   const distanceFromPress = event => Math.hypot(event.clientX - press.x, event.clientY - press.y);
 
@@ -292,10 +270,7 @@ function enablePicking(canvas, camera, meshes, selectable, selection) {
     raycaster.setFromCamera(pointer, camera);
     // Use the nearest visible mesh so a wall or the boxer can occlude the bag.
     const [hit] = raycaster.intersectObjects(meshes, false);
-    if (hit && selectable.has(hit.object)) {
-      selected = !selected;
-      for (const overlay of selection) overlay.visible = selected;
-    }
+    if (hit && selectable.has(hit.object)) onPick();
   }
 
   const options = { signal: listeners.signal };
@@ -388,7 +363,6 @@ export async function createScene(container) {
     const meshes = visibleMeshes(scene);
     const targetMeshes = visibleMeshes(target);
     const selectable = new Set([...visibleMeshes(bag), ...targetMeshes]);
-    const selection = addTargetSelection(targetMeshes, meshes);
     const updatePulse = addTargetPulse(targetMeshes);
     if (gym) {
       for (const mesh of visibleMeshes(gym.room)) mesh.receiveShadow = true;
@@ -429,7 +403,9 @@ export async function createScene(container) {
     controls.update();
     controls.saveState();
     container.addEventListener('sensai:reset-view', resetView);
-    stopPicking = enablePicking(renderer.domElement, camera, meshes, selectable, selection);
+    stopPicking = enablePicking(renderer.domElement, camera, meshes, selectable, () => {
+      container.dispatchEvent(new Event('sensai:bag-click'));
+    });
 
     function resize() {
       const { clientWidth: width, clientHeight: height } = container;

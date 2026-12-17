@@ -1,13 +1,13 @@
-window.TrainingScene = function TrainingScene({ getFrame, onStatus }) {
+window.TrainingScene = function TrainingScene({ getFrame, onStatus, onBagClick }) {
   const viewportRef = React.useRef(null);
-  const callbacksRef = React.useRef({ getFrame, onStatus });
+  const callbacksRef = React.useRef({ getFrame, onStatus, onBagClick });
   const [status, setStatus] = React.useState({
     state: 'loading', gym: null, message: 'Loading 3D scene…',
   });
 
   React.useLayoutEffect(() => {
-    callbacksRef.current = { getFrame, onStatus };
-  }, [getFrame, onStatus]);
+    callbacksRef.current = { getFrame, onStatus, onBagClick };
+  }, [getFrame, onStatus, onBagClick]);
 
   React.useEffect(() => {
     const viewport = viewportRef.current;
@@ -54,6 +54,7 @@ window.TrainingScene = function TrainingScene({ getFrame, onStatus }) {
     async function start() {
       const container = viewport.ownerDocument.createElement('div');
       container.className = 'training-scene__mount';
+      container.addEventListener('sensai:bag-click', () => callbacksRef.current.onBagClick?.());
       viewport.append(container);
       mount = container;
       report('loading', null, 'Loading 3D scene…');
@@ -106,7 +107,7 @@ window.TrainingScene = function TrainingScene({ getFrame, onStatus }) {
       <p className="training-scene__status" data-state={status.state} role="status">
         {status.message}
         {status.state === 'ready' && (
-          <span className="training-scene__hint">Click the bag or target to select or clear it. Drag to orbit. Scroll or pinch to zoom.</span>
+          <span className="training-scene__hint">Click the bag to throw the selected punch. Drag to orbit. Scroll or pinch to zoom.</span>
         )}
       </p>
     </section>

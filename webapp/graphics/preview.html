@@ -106,7 +106,7 @@
       <p id="test-readout" role="status" hidden></p>
     </fieldset>
     <div id="viewport" role="region" aria-label="3D preview" aria-describedby="help"></div>
-    <p id="help">Click the bag or target to select or clear it. Drag to orbit. Scroll or pinch to zoom.</p>
+    <p id="help">Click the bag to send a test punch. Drag to orbit. Scroll or pinch to zoom.</p>
     <noscript><p>JavaScript is required for the 3D preview.</p></noscript>
   </main>
   <script type="module">
@@ -222,6 +222,7 @@
     document.getElementById('test-hit').addEventListener('click', () => {
       queuedDetections.push({ expected: expectedPunch.value, detected: detectedPunch.value });
     });
+    viewport.addEventListener('sensai:bag-click', () => document.getElementById('test-hit').click());
     pauseButton.addEventListener('click', () => setRunning(false));
     resumeButton.addEventListener('click', () => setRunning(true));
     document.getElementById('test-reset').addEventListener('click', resetTest);
