@@ -8,6 +8,11 @@ const FIELD_OF_VIEW = 36;
 const MAX_PIXEL_RATIO = 1.75;
 const CLICK_TOLERANCE = 6;
 const PULSE_DURATION_S = 0.25;
+const IMPACT_DELAY_S = 0.25;
+const SWING_ANGLE = 0.2;
+const SWING_SPEED = 4;
+const SWING_DAMPING = 1.2;
+const SWING_DURATION_S = 5;
 // Without BoxerAnchor, the boxer's feet sit at this position in meters and face this yaw from +Z.
 const BOXER_POSITION = new THREE.Vector3(0.77, 0, 0.32);
 const BOXER_HEADING = -1.78;
@@ -61,7 +66,7 @@ function addFallbackGym(scene) {
   const hanger = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.25, 12), steel);
   hanger.position.set(bag.position.x, 2.28, bag.position.z);
   scene.add(stand, foot, arm, hanger);
-  return { bag, target };
+  return { bag, target, chain: hanger };
 }
 
 function disposeObjects(root) {
@@ -130,7 +135,7 @@ async function loadGym(signal) {
       disposeObjects(room);
       return null;
     }
-    return { room, bag, target, anchor: room.getObjectByName('BoxerAnchor') };
+    return { room, bag, target, chain: room.getObjectByName('Torus'), anchor: room.getObjectByName('BoxerAnchor') };
   } catch (error) {
     if (room) disposeObjects(room);
     if (signal.aborted) throw error;
@@ -228,6 +233,34 @@ function addTargetPulse(targetMeshes) {
     const active = age >= 0 && age < PULSE_DURATION_S;
     material.opacity = active ? 0.95 * (1 - age / PULSE_DURATION_S) : 0;
     for (const layer of layers) layer.visible = active;
+  };
+}
+
+function createBagSwing(scene, bag, target, chain, boxerPosition) {
+  const bounds = new THREE.Box3().setFromObject(chain ?? bag);
+  const pivot = new THREE.Group();
+  bounds.getCenter(pivot.position);
+  pivot.position.y = bounds.max.y;
+  scene.add(pivot);
+  for (const part of [bag, target, chain]) if (part) pivot.attach(part);
+
+  const direction = pivot.position.clone().sub(boxerPosition).setY(0).normalize();
+  const axis = direction.cross(new THREE.Vector3(0, 1, 0));
+  let hits = [];
+
+  return frame => {
+    if (frame.reset) hits = [];
+    for (const event of frame.events) {
+      if (event.punch_detected && Number.isFinite(event.time_s)) hits.push(event.time_s + IMPACT_DELAY_S);
+    }
+    hits = hits.filter(hit => frame.time_s - hit < SWING_DURATION_S);
+
+    let angle = 0;
+    for (const hit of hits) {
+      const age = Math.max(0, frame.time_s - hit);
+      angle += SWING_ANGLE * Math.sin(SWING_SPEED * age) * Math.exp(-SWING_DAMPING * age);
+    }
+    pivot.quaternion.setFromAxisAngle(axis, angle);
   };
 }
 
@@ -343,7 +376,7 @@ export async function createScene(container) {
     if (disposed || !container.isConnected) throw new DOMException('Scene mount was removed.', 'AbortError');
     mountObserver.disconnect();
 
-    const { bag, target } = gym ?? addFallbackGym(scene);
+    const { bag, target, chain } = gym ?? addFallbackGym(scene);
     motion = createMotion(boxer);
     const placement = placeBoxer(boxer, gym?.anchor);
     if (!gym) {
@@ -364,6 +397,7 @@ export async function createScene(container) {
     const targetMeshes = visibleMeshes(target);
     const selectable = new Set([...visibleMeshes(bag), ...targetMeshes]);
     const updatePulse = addTargetPulse(targetMeshes);
+    const updateSwing = createBagSwing(scene, bag, target, chain, placement.position);
     if (gym) {
       for (const mesh of visibleMeshes(gym.room)) mesh.receiveShadow = true;
       for (const mesh of visibleMeshes(bag)) mesh.castShadow = true;
@@ -429,6 +463,7 @@ export async function createScene(container) {
         if (disposed) return;
         motion.update(frame);
         updatePulse(frame);
+        updateSwing(frame);
         controls.update();
         renderer.render(scene, camera);
       },
