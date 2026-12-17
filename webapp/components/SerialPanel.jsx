@@ -48,10 +48,7 @@ window.SerialPanel = function SerialPanel({
     form.append('punch', selectedPunch || 'JAB');
 
     try {
-      const res = await fetch('http://127.0.0.1:5000/upload_bin', {
-        method: 'POST',
-        body: form,
-      });
+      const res = await window.SenseAI.uploadBin(form);
       const data = await res.json();
       if (!res.ok) {
         setFileError(data.error || `HTTP ${res.status}`);
