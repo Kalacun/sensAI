@@ -75,6 +75,12 @@ function App() {
     selectedPunchRef.current = selectedPunch;
     window.SenseAI.setExpectedPunch(selectedPunch);
   }, [selectedPunch]);
+  // Queue for punches
+  const scenePunches = useRef([]);
+  const getSceneFrame = useCallback((nowMs) => ({
+    time_s: nowMs / 1000,
+    events: scenePunches.current.splice(0),
+  }), []);
 
   const log = useCallback((msg, type = 'sys') => {
     const time = new Date().toTimeString().slice(0, 8);
@@ -97,27 +103,41 @@ function App() {
     setSensorData(null);
   };
 
+  const handleResult = (res) => {
+    clearTimeout(analyzingTimer.current);  // FIX 2: cancel the silence timeout
+    setAnalyzing(false);
+    const isOk = res.verdict === 'CORRECT';
+    setResult(res);
+    // Animation
+    scenePunches.current.push({
+      punch_detected: res.punch_detected,
+      time_s: performance.now() / 1000,
+    });
+    setWindowData(res.window_data ?? null);  // FIX 1: unpack window from result
+    triggerFlash(isOk ? 'green' : 'red');
+    if (soundEnabledRef.current) playPunchSound(isOk ? 'correct' : 'wrong');
+    setStats(prev => ({
+      total:   prev.total + 1,
+      correct: prev.correct + (isOk ? 1 : 0),
+      wrong:   prev.wrong   + (isOk ? 0 : 1),
+    }));
+    log(`${res.punch_detected} → ${res.verdict} (${res.confidence}%)`,
+        isOk ? 'ok' : 'fail');
+  };
+
+  const handleBagClick = () => handleResult({
+    verdict: 'CORRECT',
+    confidence: 100,
+    punch_detected: selectedPunch,
+    all_probs: { [selectedPunch]: 1 },
+  });
+
   /* Socket.IO bootstrap */
   useEffect(() => {
     window.SenseAI.connect(
 
       // onResult — the backend detected a punch and ran inference
-      (res) => {
-        clearTimeout(analyzingTimer.current);  // FIX 2: cancel the silence timeout
-        setAnalyzing(false);
-        const isOk = res.verdict === 'CORRECT';
-        setResult(res);
-        setWindowData(res.window_data ?? null);  // FIX 1: unpack window from result
-        triggerFlash(isOk ? 'green' : 'red');
-        if (soundEnabledRef.current) playPunchSound(isOk ? 'correct' : 'wrong');
-        setStats(prev => ({
-          total:   prev.total + 1,
-          correct: prev.correct + (isOk ? 1 : 0),
-          wrong:   prev.wrong   + (isOk ? 0 : 1),
-        }));
-        log(`${res.punch_detected} → ${res.verdict} (${res.confidence}%)`,
-            isOk ? 'ok' : 'fail');
-      },
+      handleResult,
 
       // onStatus — WebSocket or serial status changes
       (status, detail) => {
@@ -266,6 +286,7 @@ function App() {
 
               {/* ── right column ── */}
               <div className="right-col">
+                <TrainingScene getFrame={getSceneFrame} onBagClick={handleBagClick} />
                 {/* Pass real windowData instead of null */}
                 <SpectrogramDisplay result={result} analyzing={analyzing} windowData={windowData} />
                 <StatsBar stats={stats} />

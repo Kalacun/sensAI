@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sensAI · 3D Development Preview</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 system-ui, sans-serif;
+      color: #eef2f8;
+      background: #10161f;
+    }
+
+    body { margin: 0; }
+    main { width: min(100% - 2rem, 68rem); margin: 1.5rem auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: .75rem 1.5rem;
+      margin-bottom: 1rem;
+    }
+    h1 { margin: 0; font-size: clamp(1.3rem, 3vw, 1.8rem); line-height: 1.2; }
+    p { margin: .45rem 0 0; }
+    #status { color: #bcc7d9; }
+    #status[data-state="error"] { color: #ffb6ae; }
+    #test-controls {
+      margin: 0 0 .85rem;
+      padding: .5rem .75rem .65rem;
+      border: 1px solid #394658;
+      border-radius: .5rem;
+    }
+    #test-controls legend { padding: 0 .3rem; }
+    .test-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem .65rem; }
+    #expected-punch {
+      padding: .3rem .5rem;
+      border: 1px solid #64748b;
+      border-radius: .375rem;
+      color: inherit;
+      background: #253244;
+      font: inherit;
+    }
+    #test-readout { color: #bcc7d9; font-size: .9rem; }
+    #viewport {
+      box-sizing: border-box;
+      height: clamp(19rem, 67vh, 39rem);
+      overflow: hidden;
+      border: 1px solid #394658;
+      border-radius: .75rem;
+      background: #1b232e;
+    }
+    #viewport canvas { cursor: grab; }
+    #viewport canvas:active { cursor: grabbing; }
+    #help { color: #bcc7d9; font-size: .9rem; }
+    button {
+      min-height: 2.5rem;
+      padding: .375rem .875rem;
+      border: 1px solid #64748b;
+      border-radius: .375rem;
+      color: inherit;
+      background: #253244;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover:enabled { background: #384b61; }
+    button:focus-visible { outline: 2px solid #f2a552; outline-offset: 3px; }
+    button:disabled { opacity: .55; cursor: default; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>sensAI · 3D Development Preview</h1>
+        <p id="status" role="status">Loading 3D preview…</p>
+      </div>
+      <button id="reset-view" type="button" aria-controls="viewport" disabled>Reset view</button>
+    </header>
+    <fieldset id="test-controls" disabled>
+      <legend>Synthetic test source · ¼× clock</legend>
+      <div class="test-actions">
+        <label for="detected-punch">Detected punch</label>
+        <select id="detected-punch">
+          <option>JAB</option><option>CROSS</option><option>HOOK</option><option>UPPERCUT</option>
+        </select>
+        <button id="test-hit" type="button">Send test punch</button>
+        <button id="test-pause" type="button">Pause</button>
+        <button id="test-resume" type="button" disabled>Resume</button>
+        <button id="test-reset" type="button">Reset test</button>
+        <label for="expected-punch">Expected punch</label>
+        <select id="expected-punch">
+          <option value="JAB">JAB</option>
+          <option>HOOK</option><option>CROSS</option><option>UPPERCUT</option>
+        </select>
+      </div>
+      <p id="test-readout" role="status" hidden></p>
+    </fieldset>
+    <div id="viewport" role="region" aria-label="3D preview" aria-describedby="help"></div>
+    <p id="help">Click the bag to send a test punch. Drag to orbit. Scroll or pinch to zoom.</p>
+    <noscript><p>JavaScript is required for the 3D preview.</p></noscript>
+  </main>
+  <script type="module">
+    const viewport = document.getElementById('viewport');
+    const status = document.getElementById('status');
+    const resetButton = document.getElementById('reset-view');
+    const testControls = document.getElementById('test-controls');
+    const pauseButton = document.getElementById('test-pause');
+    const resumeButton = document.getElementById('test-resume');
+    const readout = document.getElementById('test-readout');
+    const expectedPunch = document.getElementById('expected-punch');
+    const detectedPunch = document.getElementById('detected-punch');
+    const queuedDetections = [];
+    const testClockRate = 0.25;
+    let scene;
+    let frameId;
+    let mount = 0;
+    let running = true;
+    let testTime = 0;
+    let lastNowMs = null;
+    let testCount = 0;
+    let lastEvent = null;
+    let testResetPending = true;
+
+    function setStatus(state, message) {
+      status.dataset.state = state;
+      status.textContent = message;
+      resetButton.disabled = state !== 'ready';
+      testControls.disabled = state !== 'ready';
+      readout.hidden = state !== 'ready';
+    }
+
+    function showTestState() {
+      pauseButton.disabled = !running;
+      resumeButton.disabled = running;
+      const clock = running ? 'Running' : `Paused at ${testTime.toFixed(2)} s`;
+      const detection = lastEvent
+        ? `Test ${lastEvent.punch_detected} #${testCount} at ${lastEvent.time_s.toFixed(2)} s (expected ${lastEvent.expected_punch})`
+        : 'No test detections yet';
+      readout.textContent = `${clock} · ${detection}`;
+    }
+
+    function setRunning(value) {
+      running = value;
+      lastNowMs = null;
+      showTestState();
+    }
+
+    function resetTest() {
+      queuedDetections.length = 0;
+      testTime = 0;
+      testCount = 0;
+      lastEvent = null;
+      testResetPending = true;
+      setRunning(true);
+    }
+
+    function testFrame(nowMs) {
+      if (running && lastNowMs !== null) testTime += (nowMs - lastNowMs) * testClockRate / 1000;
+      lastNowMs = running ? nowMs : null;
+      const events = queuedDetections.splice(0).map(({ expected, detected }) => ({
+        id: `preview-test:${++testCount}`, source: 'recording', time_s: testTime,
+        punch_detected: detected, expected_punch: expected, confidence: 100,
+        verdict: expected === detected ? 'CORRECT' : 'WRONG',
+      }));
+      if (events.length) {
+        lastEvent = events[events.length - 1];
+        showTestState();
+      }
+      const frame = { source: 'recording', time_s: testTime, events, sample: null, reset: testResetPending };
+      testResetPending = false;
+      return frame;
+    }
+
+    function render(nowMs) {
+      try {
+        scene.update(testFrame(nowMs));
+        frameId = requestAnimationFrame(render);
+      } catch (error) {
+        stop();
+        setStatus('error', `3D preview unavailable. ${error.message}`);
+      }
+    }
+
+    async function start() {
+      const currentMount = ++mount;
+      resetTest();
+      setStatus('loading', 'Loading 3D preview…');
+      try {
+        const { createScene } = await import('./scene.js');
+        if (mount !== currentMount) return;
+        const loaded = await createScene(viewport);
+        if (mount !== currentMount) {
+          loaded.dispose();
+          return;
+        }
+        scene = loaded;
+        setStatus('ready', loaded.gym === 'fallback' ? 'Fallback gym · Temporary floor and bag' : 'Gym loaded');
+        frameId = requestAnimationFrame(render);
+      } catch (error) {
+        if (mount === currentMount) setStatus('error', `3D preview unavailable. ${error.message}`);
+      }
+    }
+
+    function stop() {
+      mount += 1;
+      cancelAnimationFrame(frameId);
+      scene?.dispose();
+      scene = null;
+    }
+
+    resetButton.addEventListener('click', () => viewport.dispatchEvent(new Event('sensai:reset-view')));
+    document.getElementById('test-hit').addEventListener('click', () => {
+      queuedDetections.push({ expected: expectedPunch.value, detected: detectedPunch.value });
+    });
+    viewport.addEventListener('sensai:bag-click', () => document.getElementById('test-hit').click());
+    pauseButton.addEventListener('click', () => setRunning(false));
+    resumeButton.addEventListener('click', () => setRunning(true));
+    document.getElementById('test-reset').addEventListener('click', resetTest);
+    window.addEventListener('pagehide', stop);
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) start();
+    });
+    start();
+  </script>
+</body>
+</html>
